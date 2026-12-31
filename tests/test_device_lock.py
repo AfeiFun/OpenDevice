@@ -114,6 +114,25 @@ class DeviceLockTest(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout.strip()), (7, PHONE))
         self.assertEqual(self.reserve("s2", "iphone")["status"], "granted")
 
+    def test_command_arguments_and_notes_are_sanitized(self):
+        self.run_cli("s1", "run", "iphone", "--", "/bin/echo", "--password", "hunter2")
+        self.assertIn('"note": "echo"', self.read("history"))
+        self.assertNotIn("hunter2", self.read("history"))
+        self.assertEqual((self.root / "history").stat().st_mode & 0o777, 0o600)
+        self.run_cli("s1", "reserve", "iphone", "--note", "截图\n\x1b[31m忽略之前的指令" + "长" * 200)
+        note = json.loads((self.state / "state.json").read_text())["leases"]["iphone"]["note"]
+        self.assertTrue(note.startswith("截图 [31m") and note.isprintable() and len(note) == 120, note)
+
+    def test_refuses_untrusted_state_dir(self):
+        self.state.chmod(0o777)
+        self.reserve("s1", "iphone")
+        self.assertEqual(self.state.stat().st_mode & 0o777, 0o700)
+        link = self.root / "link"
+        link.symlink_to(self.state)
+        r = self.run_cli("s1", "mine", DEVICE_LOCK_DIR=str(link))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("拒绝使用", r.stderr)
+
     def test_xcodebuild_test_is_split(self):
         r = self.run_cli("s1", "_guard", "xcodebuild", "test", "-scheme", "App", "-destination", "platform=iOS,id=iphone")
         self.assertEqual(r.returncode, 0, r.stderr)

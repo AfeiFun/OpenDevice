@@ -87,7 +87,7 @@ The wrappers cannot see tools that bypass them (mobile-mcp, XcodeBuildMCP and si
 
 > Before touching a device or simulator, read the `device-lock` skill and reserve one. Build outside the lock, release as soon as you are done, and shut down any simulator you booted.
 
-This is cooperative coordination, not a security boundary.
+This is cooperative coordination, not a security boundary: processes running as the same user can bypass it and see each other's notes and tokens, so keep secrets out of notes.
 
 ## Configuration
 
@@ -102,7 +102,7 @@ Useful environment variables: `DEVICE_LOCK_TOKEN` (use an existing reservation),
 
 ## How it works
 
-State lives in `/tmp/device-lock/state.json`, guarded by a file lock. Every access also reclaims expired holds and hands devices to the next in line. Whether a simulator is booted or in use is inferred from the process table, so simulators opened by other means are covered too.
+State lives in `/tmp/device-lock-<uid>/state.json` (private to your user), guarded by a file lock. Every access also reclaims expired holds and hands devices to the next in line. Whether a simulator is booted or in use is inferred from the process table, so simulators opened by other means are covered too.
 
 ## Tests
 

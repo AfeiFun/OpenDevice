@@ -32,6 +32,7 @@ import plistlib
 import re
 import secrets
 import signal
+import stat
 import statistics
 import subprocess
 import sys
@@ -42,7 +43,7 @@ from pathlib import Path
 
 HOME = Path.home()
 CONFIG_FILE = Path(os.environ.get("DEVICE_LOCK_CONFIG", "~/.config/device-lock/devices.json")).expanduser()
-STATE_DIR = Path(os.environ.get("DEVICE_LOCK_DIR", "/tmp/device-lock"))
+STATE_DIR = Path(os.environ.get("DEVICE_LOCK_DIR") or f"/tmp/device-lock-{os.getuid()}")   # 放 /tmp：重启即清空，沙箱里的 Agent 也能写
 STATE_FILE = STATE_DIR / "state.json"
 MUTEX_FILE = STATE_DIR / "state.mutex"
 HISTORY_FILE = Path(os.environ.get("DEVICE_LOCK_HISTORY", "~/.local/state/device-lock/history.jsonl")).expanduser()
@@ -83,6 +84,31 @@ DEVICECTL_READONLY = {"info"}
 
 def log(msg: str) -> None:
     print(f"[device-lock] {msg}", file=sys.stderr, flush=True)
+
+
+def secure_state_dir() -> None:
+    """/tmp 谁都能写：状态目录必须是自己的、别人进不来的真实目录，否则拒绝使用。"""
+    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = os.lstat(STATE_DIR)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise PermissionError(f"{STATE_DIR} 不是当前用户自己的目录，拒绝使用")
+    if info.st_mode & 0o077:
+        os.chmod(STATE_DIR, 0o700)
+
+
+def private_append(path: Path):
+    """历史和通知日志只给自己看。"""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    f = open(path, "a", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600))
+    os.fchmod(f.fileno(), 0o600)
+    return f
+
+
+def clean_text(s: str, limit: int = 120) -> str:
+    """备注等自由文本会显示给别的 Agent：压成一行、去掉控制字符、限制长度。"""
+    s = "".join(c if c.isprintable() else " " for c in s or "")
+    s = " ".join(s.split())
+    return s if len(s) <= limit else s[:limit - 1] + "…"
 
 
 def fmt_age(sec: float) -> str:
@@ -797,8 +823,8 @@ def empty_state() -> dict:
 
 @contextmanager
 def session(cfg: dict):
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    with open(MUTEX_FILE, "a+") as mf:
+    secure_state_dir()
+    with open(MUTEX_FILE, "a+", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW, 0o600)) as mf:
         fcntl.flock(mf, fcntl.LOCK_EX)
         try:
             st = empty_state()
@@ -972,7 +998,7 @@ def new_ticket(kind: str, mode: str, want: list, match: str, note: str, ttl, ide
     if groups is None and any(is_sim(d) for d in want):
         groups = [[d] for d in want if is_sim(d)]
     return {"groups": groups, "id": secrets.token_hex(4), "kind": kind, "mode": mode, "want": want, "match": match,
-            "note": note or "", "ttl": ttl or DEFAULT_TTL, "who": ident["who"], "thread": ident["thread"],
+            "note": clean_text(note), "ttl": ttl or DEFAULT_TTL, "who": clean_text(ident["who"]), "thread": ident["thread"],
             "owner_pid": ident["owner_pid"], "waiter_pid": os.getpid() if waiter else None,
             "since": now, "expire_at": now + RESERVE_EXPIRE, "cwd": os.getcwd()}
 
@@ -993,8 +1019,7 @@ def write_history(rows: list) -> None:
     if not rows:
         return
     try:
-        HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with open(HISTORY_FILE, "a", encoding="utf-8") as f:
+        with private_append(HISTORY_FILE) as f:
             for r in rows:
                 f.write(json.dumps(r, ensure_ascii=False) + "\n")
     except Exception:
@@ -1078,8 +1103,7 @@ def dispatch(events: list) -> None:
         thread = L.get("thread")
         line = f"{time.strftime('%F %T')} {kind} → {thread or 'macOS 通知'} {L.get('who')}: {msg}\n"
         try:
-            NOTIFY_LOG.parent.mkdir(parents=True, exist_ok=True)
-            with open(NOTIFY_LOG, "a", encoding="utf-8") as f:
+            with private_append(NOTIFY_LOG) as f:
                 f.write(line)
         except Exception:
             pass
@@ -1089,7 +1113,7 @@ def dispatch(events: list) -> None:
             continue
         try:
             if thread and os.path.exists(T3_BIN):
-                with open(NOTIFY_LOG, "a") as logf:
+                with private_append(NOTIFY_LOG) as logf:
                     subprocess.Popen([T3_BIN, "thread", "send", thread, msg], stdin=subprocess.DEVNULL,
                                      stdout=logf, stderr=logf, start_new_session=True)
             elif kind in ("granted", "claim_timeout", "expiring"):
@@ -1460,6 +1484,7 @@ def guard(tool: str, args: list) -> int:
     if os.environ.get("DEVICE_LOCK_DISABLE") == "1":
         os.execv(real_cmd[0], real_cmd)
     try:
+        secure_state_dir()
         cfg = load_config()
         keys, cmd2, _, desc = analyze_command([tool] + args, cfg)
         if desc == "simctl":
@@ -1879,7 +1904,8 @@ def cmd_run(args) -> int:
             conn = ctx.st.get("connected", {})
             free = [d for d in want if d not in ctx.st["leases"] and conn.get(d) is not False]
         want = [free[0] if free else next((d for d in want if conn.get(d) is not False), want[0])]
-    note = args.note or " ".join(args.cmd)[:120]
+    # 不记录完整命令：参数里可能有密码、Token
+    note = args.note or analyze_command(args.cmd, cfg)[3] or os.path.basename(args.cmd[0])
     return run_smart(cfg, want, args.cmd, note, args.wait, args.token or os.environ.get("DEVICE_LOCK_TOKEN"))
 
 
@@ -1981,7 +2007,11 @@ def main(argv: list) -> int:
     if getattr(args, "who", None):
         identity()["who"] = args.who
     try:
+        secure_state_dir()
         return args.fn(args)
+    except PermissionError as e:
+        log(str(e))
+        return 1
     except KeyboardInterrupt:
         return 130
 
