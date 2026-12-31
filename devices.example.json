@@ -1,0 +1,16 @@
+{
+  "devices": {
+    "iphone": {
+      "udid": "00000000-0000000000000000",
+      "identifier": "00000000-0000-0000-0000-000000000000",
+      "name": "My iPhone",
+      "model": "iPhone 17 Pro",
+      "type": "iPhone",
+      "aliases": ["main"]
+    }
+  },
+  "sim": {
+    "max_booted": 4,
+    "idle_minutes": 30
+  }
+}

@@ -1,0 +1,12 @@
+#!/bin/bash
+# device-lock 拦截脚本：对受管真机跑 test / test-without-building 时自动排队加锁。
+# 其余调用零开销直通 /usr/bin/xcodebuild。DEVICE_LOCK_DISABLE=1 可跳过。
+for a in "$@"; do
+  case "$a" in
+    test|test-without-building)
+      [ -x "$HOME/.local/bin/device-lock" ] && [ "$DEVICE_LOCK_DISABLE" != "1" ] && \
+        exec "$HOME/.local/bin/device-lock" _guard xcodebuild "$@"
+      break ;;
+  esac
+done
+exec /usr/bin/xcodebuild "$@"

@@ -1,0 +1,24 @@
+#!/bin/bash
+# device-lock 拦截脚本：xcrun devicectl device … / xcrun xcodebuild test 指向受管真机时自动排队加锁；
+# xcrun simctl 里会开关或操作模拟器的子命令，走模拟器名额和独占检查（list、create、help 等直通）。
+# 其余调用零开销直通 /usr/bin/xcrun。DEVICE_LOCK_DISABLE=1 可跳过。
+prev=
+for a in "$@"; do
+  hit=
+  case "$a" in
+    devicectl|xcodebuild) hit=1 ;;
+  esac
+  if [ "$prev" = simctl ]; then
+    case "$a" in
+      boot|bootstatus|reboot|shutdown|erase|delete|install|install_app_data|uninstall|launch|terminate|openurl|push|privacy|ui|status_bar|addmedia|location|keychain|spawn|io) hit=1 ;;
+      *) break ;;
+    esac
+  fi
+  if [ -n "$hit" ]; then
+    [ -x "$HOME/.local/bin/device-lock" ] && [ "$DEVICE_LOCK_DISABLE" != "1" ] && \
+      exec "$HOME/.local/bin/device-lock" _guard xcrun "$@"
+    break
+  fi
+  prev="$a"
+done
+exec /usr/bin/xcrun "$@"

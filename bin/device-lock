@@ -1,0 +1,1990 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""device-lock v3：多个 Agent 共享真机和模拟器的预约 / 排队系统。
+
+  device-lock status                      设备占用、排队、预计等待
+  device-lock reserve <设备> --note "…"    预约（立即返回）：空闲直接给 token；否则排队，轮到时通知
+  device-lock wait <token>                阻塞等预约轮到（可放后台，结束即唤醒 Agent）
+  device-lock run <设备> -- <命令…>         排队→执行→自动释放（xcodebuild test 自动拆成锁外构建 + 锁内测试）
+  device-lock renew <token> [--ttl 15m]   续租（也是「开始使用」的确认）
+  device-lock release <token> [--keep]    释放租约 / 取消预约；模拟器会顺带关机（--keep 不关）
+  device-lock mine                        我（当前 Agent 会话）持有的租约和预约
+  device-lock acquire <设备>               阻塞式拿租约（= reserve + wait）
+  device-lock log [-n 20]                 使用历史
+  device-lock sims                        开着的模拟器：谁在用、闲置多久、名额
+  device-lock sims reap [--dry-run]       立即关掉闲置的模拟器（平时自动关）
+  device-lock sims limit <台数>            （人用）改同时开机上限
+  device-lock devices | setup             设备列表 / 重新探测真机
+  device-lock install-agent               安装 launchd 巡检（过期回收、通知）
+  device-lock force-release <设备>         （人用）强制清锁
+
+<设备>：真机 iphone / ipad / iphone,ipad（同时要两台）/ any（任一台空闲的）/ any:iphone / any:ipad
+        模拟器 sim（任一台 iPhone）/ sim:ipad / sim:duo / sim:watch / sim:iPhone 18 Pro[@27.2] / sim:<UDID>，逗号可同时要多台
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import plistlib
+import re
+import secrets
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+HOME = Path.home()
+CONFIG_FILE = Path(os.environ.get("DEVICE_LOCK_CONFIG", "~/.config/device-lock/devices.json")).expanduser()
+STATE_DIR = Path(os.environ.get("DEVICE_LOCK_DIR", "/tmp/device-lock"))
+STATE_FILE = STATE_DIR / "state.json"
+MUTEX_FILE = STATE_DIR / "state.mutex"
+HISTORY_FILE = Path(os.environ.get("DEVICE_LOCK_HISTORY", "~/.local/state/device-lock/history.jsonl")).expanduser()
+NOTIFY_LOG = Path(os.environ.get("DEVICE_LOCK_NOTIFY_LOG", "~/.local/state/device-lock/notify.log")).expanduser()
+NOTIFY_DRYRUN = os.environ.get("DEVICE_LOCK_NOTIFY_DRYRUN")  # 测试用：通知写到这个文件而不真发
+T3_BIN = os.environ.get("T3CODE_CLI_PATH") or str(HOME / ".t3/bin/t3")
+REAL = {"xcrun": "/usr/bin/xcrun", "xcodebuild": "/usr/bin/xcodebuild"}
+LAUNCHD_LABEL = "app.42studio.device-lock"
+PLIST_FILE = HOME / "Library/LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
+
+POLL_SECONDS = 1.0
+DEFAULT_WAIT = 480                  # 阻塞排队默认最多 8 分钟（低于 Agent 工具 10 分钟上限）
+DEFAULT_TTL = 15 * 60               # 租约默认 15 分钟
+CLAIM_WINDOW = int(os.environ.get("DEVICE_LOCK_CLAIM", 300))   # 轮到后保留 5 分钟等你来用
+RESERVE_EXPIRE = 2 * 3600           # 预约在队列里最多挂 2 小时
+EXPIRING_WARN = 120                 # 租约到期前 2 分钟提醒
+CONNECTED_FRESH = 300
+CONNECTED_REFRESH = 60
+DEFAULT_HOLD = 300                  # 没有历史时，估计每次占用 5 分钟
+EXIT_TIMEOUT = 75
+EXIT_USAGE = 64
+XCODEBUILD_NOINPUT = 66
+
+AGENT_NAMES = {"claude", "codex", "antigravity", "agy", "gemini", "cursor-agent", "opencode"}
+XCODEBUILD_LOCK_ACTIONS = {"test", "test-without-building"}
+XCODEBUILD_ACTIONS = XCODEBUILD_LOCK_ACTIONS | {"build", "build-for-testing", "analyze", "archive", "clean",
+                                                "installsrc", "install", "docbuild"}
+XCODEBUILD_BOOL_FLAGS = {
+    "-quiet", "-verbose", "-json", "-list", "-showsdks", "-showBuildSettings", "-showdestinations",
+    "-showTestPlans", "-usage", "-version", "-allowProvisioningUpdates", "-allowProvisioningDeviceRegistration",
+    "-retry-tests-on-failure", "-run-tests-until-failure", "-hideShellScriptEnvironment",
+    "-skipPackagePluginValidation", "-skipMacroValidation", "-disableAutomaticPackageResolution",
+    "-onlyUsePackageVersionsFromResolvedFile", "-skipUnavailableActions", "-skipPackageUpdates",
+    "-disablePackageRepositoryCache", "-skipPackageSignatureValidation",
+}
+DEVICECTL_READONLY = {"info"}
+
+
+def log(msg: str) -> None:
+    print(f"[device-lock] {msg}", file=sys.stderr, flush=True)
+
+
+def fmt_age(sec: float) -> str:
+    sec = int(max(sec, 0))
+    if sec < 60:
+        return f"{sec}秒"
+    if sec < 3600:
+        return f"{sec // 60}分{sec % 60:02d}秒" if sec < 600 else f"{sec // 60}分"
+    return f"{sec // 3600}小时{sec % 3600 // 60}分"
+
+
+def fmt_eta(sec: float) -> str:
+    if sec <= 30:
+        return "马上"
+    return f"约 {max(1, round(sec / 60))} 分钟"
+
+
+def parse_duration(s: str) -> float:
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([smh]?)\s*", s or "")
+    if not m:
+        raise argparse.ArgumentTypeError(f"时长格式不对：{s}（例：90、90s、15m、1h）")
+    return float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600}[m.group(2)]
+
+
+def pid_alive(pid) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# 模拟器：整机名额（最多同时开几台）+ 单台独占 + 闲置自动关机
+#
+# 真正的瓶颈是这台 Mac 的算力和内存，所以除了「一台只给一个会话」，还限制总台数。
+# 「谁开着、谁在用、闲了多久」全部从进程表推断，不依赖工具配合：绕过拦截脚本开的模拟器也能管到。
+# ---------------------------------------------------------------------------
+
+UDID_RE = re.compile(r"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}")
+SIM_BOOT_RE = re.compile(r"^launchd_sim .*/(Devices|XCTestDevices)/(" + UDID_RE.pattern + r")/data/")
+SIM_APP_RE = re.compile(r"^\S.*?/(?:Devices|XCTestDevices)/(" + UDID_RE.pattern + r")/data/Containers/Bundle/Application/")
+# UI 自动化工具的常驻 runner：挂几个小时也不代表有人在用
+SIM_RUNNER_RE = re.compile(r"AgentDeviceRunner|WebDriverAgent")
+SIM_DEFAULTS = {"max_booted": 4, "idle_minutes": 30}
+SIM_SCAN_FRESH = 4                  # 进程扫描缓存秒数
+SIM_SOFT_BUSY = 180                 # 没预约但 3 分钟内有动静，视为别人在用
+SIM_IDLE_FAST = 600                 # 已释放，或总数超额时，闲置 10 分钟就关
+SIM_REF_MAX = 2 * 3600              # 引用某台模拟器的主机进程，超过 2 小时就不再算「在用」（多半是忘关的日志流）
+SIM_STOP_TIMEOUT = 90
+SIM_DESTROY = {"shutdown", "erase", "delete"}
+SIM_READONLY = {"io", "spawn", "getenv", "appinfo", "listapps", "get_app_container", "pbpaste", "diagnose"}
+SIM_USED_DIR = STATE_DIR / "sim-used"
+SIM_SCAN_FILE = STATE_DIR / "sim-scan.json"
+SIM_SETS = {"": HOME / "Library/Developer/CoreSimulator/Devices", "testing": HOME / "Library/Developer/XCTestDevices"}
+AGENT_DEVICE_CLAIMS = HOME / ".agent-device/device-claims"
+SIM_PS_FILE = os.environ.get("DEVICE_LOCK_PS_FILE")          # 测试用：假的进程表
+SIM_STOP_CMD = os.environ.get("DEVICE_LOCK_SIM_STOP_CMD")    # 测试用：代替 simctl shutdown
+
+_SIMS = None
+
+
+def is_sim(dev: str) -> bool:
+    return dev.startswith("sim:")
+
+
+class Devices(dict):
+    """真机来自配置文件；`sim:<UDID>` 按需从模拟器目录查。遍历时只有真机。"""
+
+    def __missing__(self, key):
+        if isinstance(key, str) and is_sim(key):
+            u = key[4:]
+            return sim_catalog().get(u) or {"udid": u, "name": "模拟器", "model": "?", "type": "?", "os": [], "set": ""}
+        raise KeyError(key)
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+
+def sim_catalog() -> dict:
+    """所有模拟器：直接读 device.plist，机器很卡时也不会被 simctl 拖住。"""
+    global _SIMS
+    if _SIMS is not None:
+        return _SIMS
+    _SIMS = {}
+    for setname, root in SIM_SETS.items():
+        for p in root.glob("*/device.plist"):
+            try:
+                d = plistlib.loads(p.read_bytes())
+                if d.get("isDeleted"):
+                    continue
+                rt = d["runtime"].rsplit(".", 1)[-1]          # 例：iOS-27-2、iOS-27-2-iPhone19-4
+                model = d["deviceType"].rsplit(".", 1)[-1].replace("-", " ")
+                low = model.lower()
+                kind = next((k for k in ("ipad", "watch", "tv", "vision", "duo") if k in low), "iphone")
+                m = re.match(r"([A-Za-z]+)((?:-\d+)+)", rt)
+                _SIMS[d["UDID"]] = {
+                    "udid": d["UDID"], "name": d["name"], "model": model, "type": kind, "set": setname,
+                    "platform": m.group(1) if m else rt, "os": [int(x) for x in m.group(2).split("-") if x] if m else [],
+                }
+            except Exception:
+                continue
+    return _SIMS
+
+
+def sim_os(dev: dict) -> str:
+    return ".".join(map(str, dev.get("os") or [])) or "?"
+
+
+def disp(dev: str) -> str:
+    if not is_sim(dev):
+        return dev
+    d = load_config()["devices"][dev]
+    return f"{d['name']}({sim_os(d)}, {d['udid'][:8]})"
+
+
+def kind_label(devs: list) -> str:
+    return "模拟器" if devs and all(is_sim(d) for d in devs) else "真机"
+
+
+def sim_available() -> list:
+    """能用的模拟器 UDID（运行时已删的排除掉）。simctl 超时就退回 device.plist。"""
+    cat = sim_catalog()
+    try:
+        r = subprocess.run([REAL["xcrun"], "simctl", "list", "devices", "available", "-j"],
+                           capture_output=True, text=True, timeout=30)
+        ok = [d["udid"] for v in json.loads(r.stdout)["devices"].values() for d in v]
+        return [u for u in ok if u in cat]
+    except Exception:
+        return [u for u, d in cat.items() if d["set"] == ""]
+
+
+def parse_sim_ref(ref: str) -> list:
+    """sim / sim:ipad / sim:duo@27.1 / sim:iPhone 18 Pro / sim:<UDID> → 候选列表（越靠前越优先）。"""
+    q = ref[4:].strip() if ref.lower().startswith("sim:") else ("" if ref.lower() == "sim" else ref)
+    cat = sim_catalog()
+    if q.upper() in cat:
+        return ["sim:" + q.upper()]
+    q, _, ver = q.lower().partition("@")
+    q = q.strip() or "iphone"
+    hits = [cat[u] for u in sim_available()]
+    hits = [d for d in hits if d["set"] == "" and (d["type"] == q or d["name"].lower() == q)]
+    if ver:
+        want = [int(x) for x in re.findall(r"\d+", ver)]
+        hits = [d for d in hits if d["os"][:len(want)] == want]
+    if not hits:
+        log(f"没有匹配的模拟器：{ref}。写法：sim、sim:ipad、sim:duo、sim:watch、sim:iPhone 18 Pro、"
+            f"sim:iPhone 18 Pro@27.2、sim:<UDID>；现有的用 xcrun simctl list devices available 看")
+        sys.exit(EXIT_USAGE)
+    norm = lambda s: re.sub(r"[^a-z0-9]", "", s.lower())
+    # 系统新的优先；别人自己起名的（测试脚本临时建的）排最后
+    hits.sort(key=lambda d: (not norm(d["model"]).startswith(norm(d["name"])), [-x for x in d["os"]], d["name"]))
+    return ["sim:" + d["udid"] for d in hits]
+
+
+def write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp.")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def read_json(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def read_state() -> dict:
+    """不加锁的只读快照（状态文件是原子替换的）。"""
+    st = read_json(STATE_FILE)
+    return st if st.get("version") == 2 else empty_state()
+
+
+def parse_etime(s: str) -> int:
+    days, _, rest = s.rpartition("-")
+    sec = 0
+    for x in rest.split(":"):
+        sec = sec * 60 + int(x)
+    return sec + int(days or 0) * 86400
+
+
+def sim_touch(keys: list, ident: dict) -> None:
+    for k in keys:
+        try:
+            write_json(SIM_USED_DIR / f"{k[4:]}.json", {"t": time.time(), "who": ident["who"], "thread": ident["thread"],
+                                                        "owner_pid": ident["owner_pid"]})
+        except Exception:
+            pass
+
+
+def sim_scan_stale() -> None:
+    """开关机之后调用：此刻之前的进程快照一律作废。"""
+    write_json(SIM_SCAN_FILE, dict(read_json(SIM_SCAN_FILE), not_before=time.time()))
+
+
+def sim_overlay(sims: dict) -> dict:
+    """叠加拦截脚本留下的使用记录。每次实时读，不走缓存。"""
+    for u, r in sims.items():
+        t = read_json(SIM_USED_DIR / f"{u}.json")
+        if t:
+            r["active"] = max(r["active"], min(t["t"], time.time()))
+            if t["t"] > r["by_t"] and t["t"] >= r["boot"] - 60:      # 上一次开机期间的使用者不算
+                r.update(by=t.get("who"), by_t=t["t"], thread=t.get("thread"), owner_pid=t.get("owner_pid"), cwd=None)
+    return sims
+
+
+def sim_scan() -> dict:
+    """开着的模拟器：{UDID: {pid, boot, active, busy, by, thread, owner_pid, cwd}}。active 是最后一次有动静的时间。"""
+    now = time.time()
+    old = read_json(SIM_SCAN_FILE)
+    if 0 <= now - old.get("t", 0) < SIM_SCAN_FRESH and old["t"] > old.get("not_before", 0):
+        return sim_overlay(old["sims"])
+    prev = old.get("sims", {})
+    try:
+        if SIM_PS_FILE:
+            text = Path(SIM_PS_FILE).read_text(encoding="utf-8")
+        else:
+            text = subprocess.run(["/bin/ps", "-axwwo", "pid=,etime=,command="], capture_output=True, timeout=20,
+                                  check=True).stdout.decode("utf-8", "replace")
+    except Exception:
+        return sim_overlay(prev)
+    rows, sims, clones = [], {}, []
+    for line in text.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3 or ("-" not in parts[2] and "xcodebuild" not in parts[2]):
+            continue
+        try:
+            pid, age = int(parts[0]), parse_etime(parts[1])
+        except ValueError:
+            continue
+        cmd = parts[2]
+        m = SIM_BOOT_RE.match(cmd)
+        if m:
+            u = m.group(2)
+            p = prev.get(u, {})
+            keep = p.get("active", 0) if p.get("pid") == pid else 0
+            sims[u] = {"pid": pid, "boot": now - age, "active": max(now - age, keep), "busy": False,
+                       "by": None, "by_t": 0, "thread": None, "owner_pid": None, "cwd": None}
+            if m.group(1) == "XCTestDevices":
+                clones.append(u)
+        else:
+            rows.append((age, cmd))
+    for age, cmd in rows:
+        if SIM_RUNNER_RE.search(cmd):
+            continue
+        m = SIM_APP_RE.match(cmd)
+        if m:
+            # 模拟器里的 App：启动时刻算一次动静；小组件等扩展是系统自己拉起的，不算
+            if m.group(1) in sims and "/PlugIns/" not in cmd:
+                r = sims[m.group(1)]
+                r["active"] = max(r["active"], now - age)
+            continue
+        # 设备面板会一直挂着日志流，不代表有人在用
+        if "device-lock" in cmd or age > SIM_REF_MAX or " log stream " in cmd:
+            continue
+        hit = set(UDID_RE.findall(cmd)) & sims.keys()
+        if clones and re.match(r"\S*xcodebuild .*\btest", cmd):
+            hit |= set(clones)          # 并行测试的克隆机，命令行里看不到 UDID
+        for u in hit:
+            sims[u].update(busy=True, active=now)
+    # agent-device（T3 设备面板）的会话记录
+    for p in [] if SIM_PS_FILE else AGENT_DEVICE_CLAIMS.glob("*.json"):
+        c = read_json(p)
+        r, t = sims.get((c.get("device") or {}).get("id")), c.get("updatedAtMs", 0) / 1000
+        if r and t >= r["boot"] - 60 and t > r["by_t"]:
+            ws = c.get("workspace") or ""
+            r.update(active=max(r["active"], min(t, now)), by=f"agent-device@{os.path.basename(ws)}", by_t=t, cwd=ws)
+    write_json(SIM_SCAN_FILE, {"t": now, "sims": sims, "not_before": read_json(SIM_SCAN_FILE).get("not_before", 0)})
+    return sim_overlay(sims)
+
+
+def same_session(x: dict, me: dict) -> bool:
+    """x 是租约 / 票据 / 扫描记录；me 是 identity() 或票据。"""
+    return bool((me.get("thread") and x.get("thread") == me["thread"])
+                or (me.get("owner_pid") and x.get("owner_pid") == me["owner_pid"])
+                or (x.get("cwd") and not x.get("id") and me.get("cwd") == x["cwd"]))
+
+
+def sim_in_use(st: dict, u: str, r: dict, me: dict, now: float, window: float = SIM_SOFT_BUSY) -> bool:
+    """没有租约，但最近有别的会话在用。"""
+    if same_session(r, me) or now - r["active"] >= window:
+        return False
+    return r["active"] > st.get("sim_released", {}).get(u, 0)
+
+
+def sim_used(ctx) -> int:
+    return len(set(ctx.scan) | {d[4:] for d in ctx.st["leases"] if is_sim(d)})
+
+
+def sim_rank(ctx, t: dict, group: list, now: float, skip: set):
+    """给一组候选挑最合适的：自己正在用的 > 已经开着的 > 要新开的。返回 key 或 None。"""
+    best = None
+    for i, k in enumerate(group):
+        u, r = k[4:], ctx.scan.get(k[4:])
+        if k in ctx.st["leases"] or k in skip or u in ctx.st.get("sim_stopping", {}):
+            continue
+        # mode=run 是命令里指明了这一台，照跑；预约则避开别人正在用的
+        if r and t["mode"] != "run" and sim_in_use(ctx.st, u, r, t, now):
+            continue
+        rank = (not (r and same_session(r, t)), not r, i)
+        if best is None or rank < best[0]:
+            best = (rank, k)
+    return best and best[1]
+
+
+def sim_pick(ctx, t: dict, now: float, blocked: set, slots_closed: bool):
+    """返回 (选中的模拟器 或 None, 还差几个名额)。"""
+    picks = []
+    for group in t["groups"]:
+        k = sim_rank(ctx, t, group, now, blocked | set(picks))
+        if not k:
+            return None, 0
+        picks.append(k)
+    need = sum(1 for k in picks if k[4:] not in ctx.scan)
+    cap = ctx.cfg["sim"]["max_booted"]
+    if need and cap:
+        # 一次要的台数超过上限时，等全部空出来就放行，不会永远排不到
+        free = 0 if slots_closed else max(cap - sim_used(ctx), 0)
+        if need > free and (slots_closed or sim_used(ctx) > 0):
+            return None, need - free
+    return picks, 0
+
+
+def user_in_simulator() -> bool:
+    """用户正在前台手动用模拟器窗口时，不要关任何一台。"""
+    if SIM_PS_FILE:
+        return False
+    try:
+        asn = subprocess.run(["/usr/bin/lsappinfo", "front"], capture_output=True, text=True, timeout=5).stdout.strip()
+        out = subprocess.run(["/usr/bin/lsappinfo", "info", "-only", "name", asn], capture_output=True, text=True, timeout=5).stdout
+        return bool(re.search(r'"(Simulator|Device ?Hub)"', out))
+    except Exception:
+        return False
+
+
+def sim_idle_list(ctx, now: float) -> list:
+    """可以关的模拟器，[(闲置秒数, UDID)]，闲得最久的在前。"""
+    st = ctx.st
+    return sorted(((now - r["active"], u) for u, r in ctx.scan.items()
+                   if "sim:" + u not in st["leases"] and u not in st.get("sim_stopping", {}) and not r["busy"]), reverse=True)
+
+
+def sim_stop(ctx, u: str, now: float, reason: str) -> None:
+    r = ctx.scan[u]
+    ctx.st.setdefault("sim_stopping", {})[u] = now
+    ctx.shutdowns.append(u)
+    ctx.history.append({"dev": "sim:" + u, "id": "-", "who": r.get("by") or "未知", "note": f"闲置 {fmt_age(now - r['active'])}",
+                        "mode": "sim", "requested": r["boot"], "start": r["boot"], "end": now,
+                        "dur": round(now - r["boot"]), "waited": 0, "reason": reason})
+
+
+def sim_reap_plan(ctx, now: float) -> list:
+    cap, limit = ctx.cfg["sim"]["max_booted"], ctx.cfg["sim"]["idle_minutes"] * 60
+    if not limit:
+        return []
+    over = len(ctx.scan) - len(ctx.st.get("sim_stopping", {})) - cap if cap else 0
+    plan = []
+    for idle, u in sim_idle_list(ctx, now):
+        released = ctx.st.get("sim_released", {}).get(u, 0) >= ctx.scan[u]["active"]
+        if idle >= limit or (idle >= min(SIM_IDLE_FAST, limit) and (released or over > 0)):
+            plan.append((idle, u))
+            over -= 1
+    return plan
+
+
+def sim_shutdown(udids: list) -> None:
+    for u in udids:
+        extra = ["--set", "testing"] if sim_catalog().get(u, {}).get("set") == "testing" else []
+        cmd = [SIM_STOP_CMD, u] if SIM_STOP_CMD else [REAL["xcrun"], "simctl", *extra, "shutdown", u]
+        try:
+            subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except Exception as e:
+            log(f"关闭模拟器 {u} 失败：{e}")
+
+
+def resolve_sim_destination(spec: str) -> tuple:
+    """-destination 里的模拟器 → (key, 改写后的 spec)。按名字写的改成 id=，避免多台同名时锁错。"""
+    kv = dict((k.strip().lower(), v.strip()) for k, v in (p.split("=", 1) for p in spec.split(",") if "=" in p))
+    cat = sim_catalog()
+    u = kv.get("id", "").upper()
+    if u:
+        return ("sim:" + u, spec) if u in cat else (None, spec)
+    plat, name = kv.get("platform", ""), kv.get("name")
+    if not plat.endswith("Simulator") or not name:
+        return None, spec
+    hits = [cat[x] for x in sim_available()]
+    hits = [d for d in hits if d["set"] == "" and d["name"] == name and d["platform"].lower() == plat.split()[0].lower()]
+    ver = kv.get("os", "latest")
+    if ver != "latest":
+        hits = [d for d in hits if sim_os(d) == ver]
+    elif hits:
+        top = max(d["os"] for d in hits)
+        hits = [d for d in hits if d["os"] == top]
+    if not hits:
+        return None, spec
+    leases, scan, me = read_state()["leases"], sim_scan(), identity()
+    hits.sort(key=lambda d: ("sim:" + d["udid"] in leases and not same_session(leases["sim:" + d["udid"]], me),
+                             not same_session(scan.get(d["udid"], {}), me), d["udid"] not in scan))
+    rest = [p for p in spec.split(",") if p.split("=", 1)[0].strip().lower() not in ("name", "os")]
+    return "sim:" + hits[0]["udid"], ",".join(rest + ["id=" + hits[0]["udid"]])
+
+
+def held_udids() -> set:
+    return set(u for u in os.environ.get("DEVICE_LOCK_HELD", "").split(",") if u)
+
+
+def sims_not_mine(keys: list, st: dict, me: dict) -> list:
+    """被别的会话用租约占着的模拟器。"""
+    held, tok = held_udids(), os.environ.get("DEVICE_LOCK_TOKEN")
+    out = []
+    for k in keys:
+        L = st["leases"].get(k)
+        if L and k[4:] not in held and L["id"] != tok and not same_session(L, me):
+            out.append(k)
+    return out
+
+
+def tool_wait() -> float:
+    """MCP 等工具自己有超时，排队别太久，早点把原因报出去。"""
+    if "DEVICE_LOCK_WAIT" in os.environ:
+        return float(os.environ["DEVICE_LOCK_WAIT"])
+    me = identity()
+    return 60 if me["kind"] == "tool" or me["parent"] in ("node", "bun", "mobilecli") else DEFAULT_WAIT
+
+
+def warn_shared(keys: list, scan: dict, st: dict, me: dict) -> None:
+    now = time.time()
+    for k in keys:
+        r = scan.get(k[4:])
+        if r and r.get("by") and sim_in_use(st, k[4:], r, me, now):
+            log(f"注意：{disp(k)} 刚才 {r['by']} 也在用，可能互相干扰。要独占请先 device-lock reserve sim:…")
+
+
+def guard_simctl(cmd: list, at: int, cfg: dict) -> int:
+    """cmd[at] 是 simctl 的子命令。"""
+    sub, me, st = cmd[at], identity(), read_state()
+    cat, scan, now = sim_catalog(), sim_scan(), time.time()
+    args = cmd[at + 1:]
+    if me["kind"] == "human":
+        sim_touch(["sim:" + a.upper() for a in args if a.upper() in cat], me)
+        os.execv(cmd[0], cmd)
+    if sub in SIM_DESTROY and "all" in args and me["kind"] == "agent":
+        others = [u for u, r in scan.items() if cat.get(u, {}).get("set") != "testing" and u not in held_udids() and (
+            sims_not_mine(["sim:" + u], st, me)
+            or ("sim:" + u not in st["leases"] and (r["busy"] or sim_in_use(st, u, r, me, now, SIM_IDLE_FAST)) and not same_session(r, me)))]
+        if others:
+            log(f"已拦下 simctl {sub} all：别的任务正在用 {'、'.join(disp('sim:' + u) for u in others)}。"
+                f"用完请只关自己那台：simctl shutdown <UDID>，有预约就 device-lock release <token>")
+            return EXIT_USAGE
+    # booted 在同时开着多台时指向哪台不确定：能认出自己那台就换成 UDID
+    if "booted" in args:
+        opened = [u for u in scan if cat.get(u, {}).get("set") != "testing"]
+        if len(opened) > 1:
+            mine = [u for u in opened if same_session(st["leases"].get("sim:" + u, {}), me)] or \
+                   [u for u in opened if same_session(scan[u], me)]
+            if len(mine) == 1:
+                i = at + 1 + args.index("booted")
+                cmd = cmd[:i] + mine + cmd[i + 1:]
+                args = cmd[at + 1:]
+                log(f"现在开着 {len(opened)} 台，booted 已替换成你在用的 {disp('sim:' + mine[0])}")
+            else:
+                log(f"注意：现在开着 {len(opened)} 台模拟器，booted 可能指到别人那台，请改用 UDID")
+    keys = ["sim:" + a.upper() for a in args if a.upper() in cat]
+    if not keys:                                   # simctl 也接受设备名
+        keys = [k for k in ("sim:" + u for u, d in cat.items() if d["set"] == "" and d["name"] in args)][:1]
+    if not keys:
+        os.execv(cmd[0], cmd)
+    foreign = sims_not_mine(keys, st, me) if me["kind"] == "agent" else []
+    if foreign and sub in SIM_DESTROY:
+        log("已拦下 simctl %s：%s" % (sub, "；".join(f"{disp(k)} 正被 {st['leases'][k]['who']} 预约使用" for k in foreign)))
+        return EXIT_TIMEOUT
+    opening = sub == "boot" or (sub == "bootstatus" and any(re.match(r"-\w*b", a) for a in args))
+    # 已预约的那台本来就占着名额；后台工具（T3 设备面板等）替预约者开机时直接放行，否则会被它自己的预约挡住
+    need_slot = [k for k in keys if k[4:] not in scan and k[4:] not in held_udids()
+                 and not (me["kind"] == "tool" and k in st["leases"])] if opening else []
+    note = os.environ.get("DEVICE_LOCK_NOTE") or f"auto: simctl {sub}"
+    if (foreign and sub not in SIM_READONLY) or need_slot:
+        rc = run_locked(cfg, foreign or need_slot, cmd, note, tool_wait(), os.environ.get("DEVICE_LOCK_TOKEN"))
+        if rc != EXIT_TIMEOUT:
+            sim_touch(keys, me)
+            sim_scan_stale()
+        return rc
+    if sub not in SIM_DESTROY and not foreign:
+        if sub not in SIM_READONLY and me["kind"] == "agent":
+            warn_shared(keys, scan, st, me)
+        sim_touch(keys, me)
+    os.execv(cmd[0], cmd)
+
+
+def sim_lines(ctx, now: float) -> list:
+    st, cap = ctx.st, ctx.cfg["sim"]["max_booted"]
+    out = [f"模拟器：开着 {len(ctx.scan)} 台，上限 {cap or '不限'}，闲置 {ctx.cfg['sim']['idle_minutes']} 分钟自动关"]
+    for u, r in sorted(ctx.scan.items(), key=lambda x: -x[1]["active"]):
+        L = st["leases"].get("sim:" + u)
+        d = ctx.cfg["devices"]["sim:" + u]
+        if L:
+            s = "占用：" + describe_lease(L, now)
+        elif u in st.get("sim_stopping", {}):
+            s = "正在关机"
+        else:
+            s = ("使用中（未预约）" if r["busy"] or sim_in_use(st, u, r, {}, now) else f"闲置 {fmt_age(now - r['active'])}")
+            s += f" · 最近使用 {r['by']}" if r.get("by") else ""
+        out.append(f"  {d['name']} · {d.get('platform', '')} {sim_os(d)} · {u}{' · 测试克隆' if d['set'] else ''}\n"
+                   f"      {s} · 已开机 {fmt_age(now - r['boot'])}")
+    for k, L in st["leases"].items():
+        if is_sim(k) and k[4:] not in ctx.scan:
+            out.append(f"  {disp(k)}（未开机，已留名额）\n      占用：{describe_lease(L, now)}")
+    return out
+
+
+def cmd_sims(args) -> int:
+    cfg = load_config()
+    now = time.time()
+    if args.action == "limit":
+        if args.value is None or args.value < 0:
+            log("用法：device-lock sims limit <台数>（0 = 不限）")
+            return EXIT_USAGE
+        raw = read_json(CONFIG_FILE)
+        raw.setdefault("devices", {})
+        raw["sim"] = {**cfg["sim"], "max_booted": args.value}
+        write_json_pretty(CONFIG_FILE, raw)
+        print(f"同时开机上限已改为 {args.value or '不限'}")
+        return 0
+    if args.action == "reap":
+        with session(cfg) as ctx:
+            plan = sim_reap_plan(ctx, now)
+            if not args.dry_run:
+                for _, u in plan:
+                    sim_stop(ctx, u, now, "idle")
+        for idle, u in plan:
+            print(f"{'会关闭' if args.dry_run else '正在关闭'} {disp('sim:' + u)} · 闲置 {fmt_age(idle)}")
+        if not plan:
+            print("没有需要关的闲置模拟器")
+        return 0
+    with session(cfg) as ctx:
+        lines, data = sim_lines(ctx, now), json.loads(json.dumps(ctx.scan))
+    print(json.dumps({"max_booted": cfg["sim"]["max_booted"], "booted": data}, ensure_ascii=False, indent=1) if args.json
+          else "\n".join(lines))
+    return 0
+
+
+def write_json_pretty(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------------------
+# 配置
+# ---------------------------------------------------------------------------
+
+def load_config() -> dict:
+    data = {"devices": {}}
+    if CONFIG_FILE.exists():
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+    data["devices"] = Devices(data.get("devices") or {})
+    data["sim"] = {**SIM_DEFAULTS, **(data.get("sim") or {})}
+    for dev in data["devices"].values():
+        if not dev.get("type"):
+            dev["type"] = "iPad" if "ipad" in (dev.get("model") or "").lower() else "iPhone"
+    return data
+
+
+def device_aliases(key: str, dev: dict) -> set:
+    vals = {key, dev.get("udid"), dev.get("identifier"), dev.get("name"), dev.get("ecid")}
+    vals.update(dev.get("aliases", []))
+    return {str(v).lower() for v in vals if v}
+
+
+def resolve_device(cfg: dict, ref: str):
+    ref_l = (ref or "").strip().lower()
+    for key, dev in cfg["devices"].items():
+        if ref_l in device_aliases(key, dev):
+            return key
+    return None
+
+
+def die_unknown(cfg: dict, ref: str):
+    known = ", ".join(cfg["devices"]) or "（无，先跑 device-lock setup）"
+    log(f"未知设备：{ref}。受管设备：{known}；也可用 any / any:iphone / any:ipad；模拟器写 sim / sim:ipad / sim:<名字或 UDID>")
+    sys.exit(EXIT_USAGE)
+
+
+def parse_spec(cfg: dict, spec: str):
+    """返回 (want 设备列表, match: all|any|sims, groups 模拟器候选分组或 None)。"""
+    refs = [x.strip() for x in (spec or "").split(",") if x.strip()]
+    sim_refs = [x for x in refs if x.lower() == "sim" or x.lower().startswith("sim:") or x.upper() in sim_catalog()]
+    if sim_refs:
+        if len(sim_refs) != len(refs):
+            log("真机和模拟器请分开预约")
+            sys.exit(EXIT_USAGE)
+        groups = [parse_sim_ref(x) for x in sim_refs]
+        return sorted({k for g in groups for k in g}), "sims", groups
+    s = (spec or "").strip().lower()
+    if s == "any" or s.startswith("any:"):
+        typ = s.split(":", 1)[1] if ":" in s else None
+        want = [k for k, d in cfg["devices"].items() if typ is None or d["type"].lower() == typ]
+        if not want:
+            die_unknown(cfg, spec)
+        return want, "any", None
+    keys = []
+    for r in s.split(","):
+        k = resolve_device(cfg, r)
+        if k is None:
+            die_unknown(cfg, r)
+        keys.append(k)
+    return sorted(set(keys)), "all", None
+
+
+# ---------------------------------------------------------------------------
+# 身份：谁在用（Agent 类型、所属会话进程、T3 线程）
+# ---------------------------------------------------------------------------
+
+_IDENT = None
+
+
+def _ancestors() -> list:
+    try:
+        out = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,comm="], capture_output=True, text=True, timeout=3).stdout
+    except Exception:
+        return []
+    table = {}
+    for line in out.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            table[int(parts[0])] = (int(parts[1]), os.path.basename(parts[2]).lower())
+    chain, pid, seen = [], os.getppid(), set()
+    while pid in table and pid not in seen and pid > 1:
+        seen.add(pid)
+        ppid, name = table[pid]
+        chain.append((pid, name))
+        pid = ppid
+    return chain
+
+
+def identity() -> dict:
+    global _IDENT
+    if _IDENT:
+        return _IDENT
+    env = os.environ
+    chain = _ancestors()
+    owner_pid, owner_name = None, None
+    if env.get("CLAUDE_PID") and pid_alive(env["CLAUDE_PID"]):
+        owner_pid, owner_name = int(env["CLAUDE_PID"]), "claude"
+    else:
+        for pid, name in chain:
+            if name in AGENT_NAMES:
+                owner_pid, owner_name = pid, name
+                break
+    if env.get("DEVICE_LOCK_AGENT"):
+        agent = env["DEVICE_LOCK_AGENT"]
+    elif env.get("CLAUDECODE") or env.get("CLAUDE_CODE_ENTRYPOINT"):
+        agent = "claude"
+    elif any(k.startswith("CODEX_") for k in env):
+        agent = "codex"
+    elif owner_name:
+        agent = {"agy": "antigravity", "gemini": "antigravity"}.get(owner_name, owner_name)
+    else:
+        agent = "human" if sys.stdin.isatty() else "agent"
+    thread = env.get("T3CODE_THREAD_ID") or None
+    if thread:
+        # T3 会回收空闲线程的 provider 进程；T3 线程靠租约到期 + 消息提醒管理，不绑进程
+        owner_pid = None
+    who = f"{agent}{'+t3' if thread else ''}@{Path.cwd().name}"
+    if thread:
+        who += f"#{thread[:8]}"
+    # tool：agent-device 这类多个会话共用的后台服务，认不出是替谁干活
+    kind = "human" if agent == "human" else ("agent" if thread or owner_name else "tool")
+    _IDENT = {"who": who, "owner_pid": owner_pid, "thread": thread, "kind": kind, "cwd": os.getcwd(),
+              "parent": chain[0][1] if chain else ""}
+    return _IDENT
+
+
+# ---------------------------------------------------------------------------
+# 状态：一个 json + flock；每次进出都 reconcile（回收、授予、产生通知）
+# ---------------------------------------------------------------------------
+
+class Ctx:
+    def __init__(self, st, cfg):
+        self.st, self.cfg = st, cfg
+        self.events, self.history, self.shutdowns = [], [], []
+        self._scan = None
+
+    @property
+    def scan(self) -> dict:
+        if self._scan is None:
+            self._scan = sim_scan()
+        return self._scan
+
+    def reconcile(self):
+        reconcile(self, time.time())
+
+
+def empty_state() -> dict:
+    return {"version": 2, "leases": {}, "queue": [], "connected": {}, "connected_at": 0}
+
+
+@contextmanager
+def session(cfg: dict):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(MUTEX_FILE, "a+") as mf:
+        fcntl.flock(mf, fcntl.LOCK_EX)
+        try:
+            st = empty_state()
+            if STATE_FILE.exists():
+                try:
+                    loaded = json.loads(STATE_FILE.read_text(encoding="utf-8") or "{}")
+                    if loaded.get("version") == 2:
+                        st = loaded
+                except json.JSONDecodeError:
+                    pass
+            ctx = Ctx(st, cfg)
+            ctx.reconcile()
+            yield ctx
+            ctx.reconcile()
+            fd, tmp = tempfile.mkstemp(dir=STATE_DIR, prefix=".state.")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(st, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, STATE_FILE)
+        finally:
+            fcntl.flock(mf, fcntl.LOCK_UN)
+    write_history(ctx.history)
+    dispatch(ctx.events)
+    sim_shutdown(ctx.shutdowns)
+
+
+def end_lease(ctx: Ctx, dev: str, reason: str) -> dict:
+    L = ctx.st["leases"].pop(dev)
+    now = time.time()
+    if is_sim(dev):
+        # 在锁内作废快照，下一个等名额的才能看到刚开起来的这台
+        sim_scan_stale()
+        ctx._scan = None
+        if L.get("mode") == "lease":
+            ctx.st.setdefault("sim_released", {})[dev[4:]] = now
+    ctx.history.append({
+        "dev": dev, "id": L["id"], "who": L.get("who"), "note": L.get("note"), "mode": L.get("mode"),
+        "requested": L.get("requested"), "start": L.get("since"), "end": now,
+        "dur": round(now - L.get("since", now)), "waited": round(L.get("since", now) - L.get("requested", now)),
+        "reason": reason,
+    })
+    return L
+
+
+def add_event(ctx: Ctx, kind: str, L: dict, devs: list) -> None:
+    for k, lid, ds in ctx.events:
+        if k == kind and lid["id"] == L["id"]:
+            ds.extend(d for d in devs if d not in ds)
+            return
+    ctx.events.append((kind, dict(L), list(devs)))
+
+
+def reconcile(ctx: Ctx, now: float) -> None:
+    st = ctx.st
+    leases = st["leases"]
+    if st.get("sim_stopping"):
+        st["sim_stopping"] = {u: t for u, t in st["sim_stopping"].items()
+                              if u in ctx.scan and now - t < SIM_STOP_TIMEOUT and ctx.scan[u]["boot"] <= t + 1}   # 关掉后又被重新开机的，清掉标记
+    if st.get("sim_released"):
+        st["sim_released"] = {u: t for u, t in st["sim_released"].items() if now - t < 86400}
+    # 0) 模拟器还在用就自动续租，不用 Agent 惦记
+    for dev, L in leases.items():
+        if is_sim(dev) and L["mode"] == "lease" and L.get("claimed") and L["expires"] - now < EXPIRING_WARN:
+            active = ctx.scan.get(dev[4:], {}).get("active", 0)
+            if active > L["since"] and active + L["ttl"] > L["expires"]:
+                L["expires"], L["warned"] = active + L["ttl"], False
+    # 1) 回收租约
+    for dev in list(leases):
+        L = leases[dev]
+        reason = None
+        if L["mode"] == "run":
+            if not any(pid_alive(p) for p in L.get("pids", [])):
+                reason = "done"
+        else:
+            if L.get("owner_pid") and not pid_alive(L["owner_pid"]):
+                reason = "owner_gone"
+            elif not L.get("claimed") and now > L.get("claim_deadline", 0):
+                reason = "claim_timeout"
+            elif now > L.get("expires", 0):
+                reason = "expired"
+            elif (L.get("claimed") and L["expires"] - now < EXPIRING_WARN and not L.get("warned")
+                  and L.get("ttl", 0) > 2 * EXPIRING_WARN):
+                L["warned"] = True
+                add_event(ctx, "expiring", L, [dev])
+        if reason:
+            end_lease(ctx, dev, reason)
+            if reason in ("claim_timeout", "expired"):
+                add_event(ctx, reason, L, [dev])
+    # 2) 清理队列
+    keep = []
+    for t in st["queue"]:
+        if t.get("waiter_pid") and not pid_alive(t["waiter_pid"]):
+            if t["kind"] == "wait":
+                continue
+            t["waiter_pid"] = None
+        if t.get("owner_pid") and not pid_alive(t["owner_pid"]):
+            continue
+        if t["kind"] == "reserve" and now > t.get("expire_at", now + 1):
+            add_event(ctx, "ticket_expired", t, t["want"])
+            continue
+        keep.append(t)
+    # 3) 先来先得地授予；被前面的人等着的设备，后面的人不能插队
+    conn, fresh = st.get("connected", {}), now - st.get("connected_at", 0) < CONNECTED_FRESH
+    blocked, remaining, shortage = set(), [], 0
+    for t in keep:
+        want = t["want"]
+        if t.get("groups"):
+            hard = [d for d in want if not is_sim(d)]
+            picks, short = sim_pick(ctx, t, now, blocked, shortage > 0)
+            if picks and all(d not in leases and d not in blocked for d in hard):
+                grant(ctx, t, hard + picks, now)
+                continue
+            shortage += short
+            blocked.update(hard + [g[0] for g in t["groups"] if len(g) == 1])
+            remaining.append(t)
+            continue
+        if t["match"] == "any":
+            cands = [d for d in want if not (fresh and conn.get(d) is False)] or want
+            free = [d for d in cands if d not in leases and d not in blocked]
+            if free:
+                grant(ctx, t, [free[0]], now)
+                continue
+        elif all(d not in leases and d not in blocked for d in want):
+            grant(ctx, t, want, now)
+            continue
+        blocked.update(want)
+        remaining.append(t)
+    st["queue"] = remaining
+    # 4) 有人在等名额：关掉闲得最久的模拟器腾位置
+    shortage -= len(st.get("sim_stopping", {}))
+    if shortage > 0:
+        idle = [u for sec, u in sim_idle_list(ctx, now) if sec >= SIM_SOFT_BUSY]
+        if idle and not user_in_simulator():
+            for u in idle[:shortage]:
+                sim_stop(ctx, u, now, "evicted")
+
+
+def grant(ctx: Ctx, t: dict, devs: list, now: float) -> None:
+    live = pid_alive(t.get("waiter_pid"))
+    L = {"id": t["id"], "who": t["who"], "note": t.get("note", ""), "thread": t.get("thread"),
+         "owner_pid": t.get("owner_pid"), "mode": t["mode"], "ttl": t.get("ttl", DEFAULT_TTL),
+         "requested": t["since"], "since": now, "devices": devs, "cwd": t.get("cwd")}
+    if t["mode"] == "run":
+        L["pids"] = [t["waiter_pid"]]
+    else:
+        L["claim_deadline"] = now + CLAIM_WINDOW
+        if live:
+            L["claimed"], L["expires"] = True, now + L["ttl"]
+        else:
+            L["claimed"], L["expires"] = False, L["claim_deadline"]
+            add_event(ctx, "granted", L, devs)
+    for d in devs:
+        ctx.st["leases"][d] = dict(L)
+
+
+def claim(ctx: Ctx, lid: str, ttl=None) -> list:
+    now, devs = time.time(), []
+    for d, L in ctx.st["leases"].items():
+        if L["id"] == lid:
+            devs.append(d)
+            if L["mode"] == "lease":
+                L["claimed"] = True
+                L["expires"] = max(L.get("expires", 0), now + (ttl or L.get("ttl", DEFAULT_TTL)))
+                if ttl:
+                    L["expires"] = now + ttl
+                L["warned"] = False
+    return devs
+
+
+def new_ticket(kind: str, mode: str, want: list, match: str, note: str, ttl, ident: dict, waiter: bool, groups=None) -> dict:
+    now = time.time()
+    if groups is None and any(is_sim(d) for d in want):
+        groups = [[d] for d in want if is_sim(d)]
+    return {"groups": groups, "id": secrets.token_hex(4), "kind": kind, "mode": mode, "want": want, "match": match,
+            "note": note or "", "ttl": ttl or DEFAULT_TTL, "who": ident["who"], "thread": ident["thread"],
+            "owner_pid": ident["owner_pid"], "waiter_pid": os.getpid() if waiter else None,
+            "since": now, "expire_at": now + RESERVE_EXPIRE, "cwd": os.getcwd()}
+
+
+def lease_devs(st: dict, lid: str) -> list:
+    return sorted(d for d, L in st["leases"].items() if L["id"] == lid)
+
+
+def find_ticket(st: dict, lid: str):
+    return next((t for t in st["queue"] if t["id"] == lid), None)
+
+
+# ---------------------------------------------------------------------------
+# 历史与预计等待
+# ---------------------------------------------------------------------------
+
+def write_history(rows: list) -> None:
+    if not rows:
+        return
+    try:
+        HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with open(HISTORY_FILE, "a", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def read_history(n: int = 400) -> list:
+    try:
+        lines = HISTORY_FILE.read_text(encoding="utf-8").splitlines()[-n:]
+        return [json.loads(x) for x in lines if x.strip()]
+    except Exception:
+        return []
+
+
+def hold_medians() -> dict:
+    per = {}
+    for r in read_history():
+        if r.get("reason") in ("done", "released", "expired", "owner_gone") and r.get("dur", 0) > 0:
+            per.setdefault(r["dev"], []).append(r["dur"])
+    return {d: statistics.median(v[-20:]) for d, v in per.items()}
+
+
+def eta_seconds(st: dict, t: dict, med: dict, now: float) -> float:
+    est = []
+    if t.get("groups"):
+        rest = [max(DEFAULT_HOLD - (now - L["since"]), 30) for d, L in st["leases"].items() if is_sim(d)]
+        return min(rest) if rest else SIM_SOFT_BUSY
+    idx = st["queue"].index(t) if t in st["queue"] else len(st["queue"])
+    for d in t["want"]:
+        m = med.get(d, DEFAULT_HOLD)
+        L = st["leases"].get(d)
+        rest = 0.0
+        if L:
+            used = now - L["since"]
+            rest = max(m - used, 30)
+            if L["mode"] == "lease":
+                rest = min(rest, max(L["expires"] - now, 0))
+        rest += sum(med.get(d, DEFAULT_HOLD) for q in st["queue"][:idx] if d in q["want"])
+        est.append(rest)
+    return (min(est) if t["match"] == "any" else max(est)) if est else 0
+
+
+# ---------------------------------------------------------------------------
+# 通知：T3 线程消息（唤醒 Agent）；不在 T3 里就发 macOS 通知
+# ---------------------------------------------------------------------------
+
+def render(kind: str, L: dict, devs: list):
+    d, what = "、".join(disp(x) for x in devs[:2]) + ("等" if len(devs) > 2 else ""), kind_label(devs)
+    cfg = load_config()
+    udids = ",".join(cfg["devices"].get(x, {}).get("udid", "?") for x in devs)
+    tok = L["id"]
+    note = f"（你的备注：{L['note']}）" if L.get("note") else ""
+    if kind == "granted" and what == "模拟器":
+        return (f"【device-lock】轮到你用模拟器 {d} 了{note}。token={tok}，UDID={udids}。"
+                f"为你保留 {CLAIM_WINDOW // 60} 分钟：先执行 `device-lock renew {tok}` 确认，再按 UDID 使用"
+                f"（没开机就 `xcrun simctl bootstatus <UDID> -b`）。用完或不需要了，立刻 `device-lock release {tok}`（会顺带关机）。")
+    if kind == "granted":
+        return (f"【device-lock】轮到你用真机 {d} 了{note}。token={tok}，UDID={udids}。"
+                f"设备为你保留 {CLAIM_WINDOW // 60} 分钟：现在先执行 `device-lock renew {tok}` 确认开始使用"
+                f"（之后用 `device-lock run {devs[0]} --token {tok} -- …` 或 `DEVICE_LOCK_TOKEN={tok} …` 操作），"
+                f"超时没确认会自动让给下一位。用完立刻 `device-lock release {tok}`。"
+                f"如果你已经不需要了，直接 `device-lock release {tok}`。")
+    if kind == "claim_timeout":
+        return (f"【device-lock】{what} {d} 轮到你后 {CLAIM_WINDOW // 60} 分钟内没有开始使用，已让给下一位（token={tok} 作废）{note}。"
+                f"还需要的话重新 `device-lock reserve …`。")
+    if kind == "expiring":
+        return (f"【device-lock】你持有的{what} {d} 租约约 {EXPIRING_WARN // 60} 分钟后到期（token={tok}）{note}。"
+                f"还在用就 `device-lock renew {tok}`；已经用完请立刻 `device-lock release {tok}`。")
+    if kind == "expired":
+        return f"【device-lock】你持有的{what} {d} 租约已到期并被收回（token={tok}）{note}。需要的话重新 `device-lock reserve …`。"
+    if kind == "ticket_expired":
+        return f"【device-lock】你对{what} {d} 的预约排了 {RESERVE_EXPIRE // 3600} 小时仍未轮到，已自动取消（token={tok}）{note}。"
+    return None
+
+
+def dispatch(events: list) -> None:
+    for kind, L, devs in events:
+        msg = render(kind, L, devs)
+        if not msg:
+            continue
+        thread = L.get("thread")
+        line = f"{time.strftime('%F %T')} {kind} → {thread or 'macOS 通知'} {L.get('who')}: {msg}\n"
+        try:
+            NOTIFY_LOG.parent.mkdir(parents=True, exist_ok=True)
+            with open(NOTIFY_LOG, "a", encoding="utf-8") as f:
+                f.write(line)
+        except Exception:
+            pass
+        if NOTIFY_DRYRUN:
+            with open(NOTIFY_DRYRUN, "a", encoding="utf-8") as f:
+                f.write(f"{kind}\t{thread or '-'}\t{msg}\n")
+            continue
+        try:
+            if thread and os.path.exists(T3_BIN):
+                with open(NOTIFY_LOG, "a") as logf:
+                    subprocess.Popen([T3_BIN, "thread", "send", thread, msg], stdin=subprocess.DEVNULL,
+                                     stdout=logf, stderr=logf, start_new_session=True)
+            elif kind in ("granted", "claim_timeout", "expiring"):
+                title = {"granted": f"{kind_label(devs)}轮到你了", "claim_timeout": "预约已失效", "expiring": "租约快到期"}[kind]
+                text = f"{'、'.join(disp(x) for x in devs)} · {L.get('who')} · token {L['id']}"
+                script = f'display notification {json.dumps(text)} with title "device-lock" subtitle {json.dumps(title)} sound name "Glass"'
+                subprocess.Popen(["/usr/bin/osascript", "-e", script], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# 等待授予（acquire / run / wait / _guard 共用）
+# ---------------------------------------------------------------------------
+
+class WaitTimeout(Exception):
+    pass
+
+
+class TicketGone(Exception):
+    pass
+
+
+def sim_wait_reason(st: dict, t: dict) -> str:
+    scan, cap = sim_scan(), load_config()["sim"]["max_booted"]
+    single = [g[0] for g in t["groups"] if len(g) == 1]
+    held = [f"{disp(k)} 正被 {st['leases'][k]['who']} 使用" for k in single if k in st["leases"]]
+    held += [f"{disp(k)} 刚才 {scan[k[4:]].get('by') or '别的任务'} 还在用" for k in single
+             if k not in st["leases"] and k[4:] in scan]
+    used = len(set(scan) | {d[4:] for d in st["leases"] if is_sim(d)})
+    return "；".join(held) or (f"模拟器已开 {used} 台（上限 {cap}），正在等空闲的关掉" if cap and used >= cap else "符合条件的模拟器都在用")
+
+
+def queue_msg(st: dict, t: dict, med: dict, now: float) -> str:
+    pos = st["queue"].index(t) + 1
+    if t.get("groups"):
+        return f"{sim_wait_reason(st, t)}；你排第 {pos} 位，预计{fmt_eta(eta_seconds(st, t, med, now))}"
+    holders = [f"{d} 正被 {st['leases'][d]['who']} 使用" + (f"（{st['leases'][d]['note']}）" if st['leases'][d].get('note') else "")
+               for d in t["want"] if d in st["leases"]]
+    head = "；".join(holders) or f"{'/'.join(t['want'])} 即将空出"
+    return f"{head}；你排第 {pos} 位，预计{fmt_eta(eta_seconds(st, t, med, now))}"
+
+
+def wait_for_grant(cfg: dict, ticket=None, existing_id=None, wait: float = DEFAULT_WAIT) -> tuple:
+    """阻塞直到被授予。返回 (id, devs)。超时抛 WaitTimeout（wait 型票据会被移除，reserve 型保留）。"""
+    lid = ticket["id"] if ticket else existing_id
+    deadline = time.time() + max(wait, 0)
+    med = hold_medians()
+    last, first, granted = None, True, False
+    try:
+        while True:
+            now = time.time()
+            with session(cfg) as ctx:
+                st = ctx.st
+                if first and ticket:
+                    st["queue"].append(ticket)
+                t = find_ticket(st, lid)
+                if t:
+                    t["waiter_pid"] = os.getpid()
+                ctx.reconcile()
+                devs = lease_devs(st, lid)
+                if devs:
+                    claim(ctx, lid)
+                    granted = True
+                    return lid, devs
+                t = find_ticket(st, lid)
+                if not t:
+                    raise TicketGone(lid)
+                msg = queue_msg(st, t, med, now)
+            first = False
+            if now >= deadline:
+                raise WaitTimeout(msg)
+            key = msg.split("预计")[0]
+            if key != last:
+                log(f"排队中：{msg}（最多再等 {fmt_age(deadline - now)}）")
+                last = key
+            time.sleep(POLL_SECONDS)
+    finally:
+        if not granted:
+            try:
+                with session(cfg) as ctx:
+                    t = find_ticket(ctx.st, lid)
+                    if t and t["kind"] == "wait":
+                        ctx.st["queue"].remove(t)
+                    elif t:
+                        t["waiter_pid"] = None
+            except Exception:
+                pass
+
+
+def print_grant(cfg: dict, lid: str, devs: list, as_json: bool, ttl=None) -> None:
+    udid = ",".join(cfg["devices"][d]["udid"] for d in devs)
+    if as_json:
+        print(json.dumps({"status": "granted", "token": lid, "devices": devs, "udid": udid}))
+        return
+    print("status=granted")
+    print(f"token={lid}")
+    print(f"devices={','.join(devs)}")
+    print(f"udid={udid}")
+    if all(is_sim(d) for d in devs):
+        off = [cfg["devices"][d]["udid"] for d in devs if d[4:] not in sim_scan()]
+        print("name=" + ",".join(disp(d) for d in devs))
+        print("提示：模拟器已归你" + (f"，{'、'.join(off)} 还没开机，先 xcrun simctl bootstatus <UDID> -b" if off else "，已经开机，直接用")
+              + f"。命令和工具里一律写 UDID，别写 booted；在用时会自动续租，用完立刻 device-lock release {lid}（会顺带关机）")
+        return
+    print(f"提示：设备已归你（租约 {fmt_age(ttl or DEFAULT_TTL)}，用 renew 续）。操作时带 --token {lid} 或 DEVICE_LOCK_TOKEN={lid}；"
+          f"用完立刻 device-lock release {lid}")
+
+
+# ---------------------------------------------------------------------------
+# 加锁执行
+# ---------------------------------------------------------------------------
+
+def run_locked(cfg: dict, devs: list, cmd: list, note: str, wait: float, token=None, fallback=None) -> int:
+    """以 run 模式拿到 devs（全部）后执行 cmd；cmd 返回 66 且给了 fallback 时在锁内改跑 fallback。"""
+    held = [u for u in os.environ.get("DEVICE_LOCK_HELD", "").split(",") if u]
+    need = [d for d in sorted(set(devs)) if cfg["devices"][d]["udid"] not in held]
+    if token and need:
+        with session(cfg) as ctx:
+            mine = set(claim(ctx, token))
+        need = [d for d in need if d not in mine]
+        held += [cfg["devices"][d]["udid"] for d in mine]
+    my_id = None
+    mine = [d for d in need if is_sim(d) and same_session(read_state()["leases"].get(d, {"mode": ""}), identity())
+            and read_state()["leases"].get(d, {}).get("mode") == "lease"]
+    if mine:      # 本会话已经预约了这台模拟器，不用带 token
+        need = [d for d in need if d not in mine]
+        held += [d[4:] for d in mine]
+    if need:
+        ident = identity()
+        t = new_ticket("wait", "run", need, "all", note, None, ident, waiter=True)
+        try:
+            my_id, _ = wait_for_grant(cfg, ticket=t, wait=wait)
+        except WaitTimeout as e:
+            log(f"排队超时：{e}")
+            log("稍后重试；或改用 `device-lock reserve` 预约，轮到时会通知你。别绕过锁直接操作设备。"
+                + ("已经开着的见 `device-lock sims`" if any(is_sim(d) for d in need) else ""))
+            return EXIT_TIMEOUT
+        except KeyboardInterrupt:
+            return 130
+        held += [cfg["devices"][d]["udid"] for d in need]
+        log(f"已占用 {', '.join(disp(d) for d in need)}")
+
+    env = dict(os.environ)
+    env["DEVICE_LOCK_HELD"] = ",".join(held)
+    if devs:
+        env["DEVICE_UDID"] = cfg["devices"][sorted(devs)[0]]["udid"]
+    state = {"child": None}
+
+    def forward(signum, _frame):
+        c = state["child"]
+        if c and c.poll() is None:
+            try:
+                c.send_signal(signum)
+            except Exception:
+                pass
+
+    old = {s: signal.signal(s, forward) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+
+    def spawn(c):
+        c = substitute(c, cfg, sorted(devs))
+        try:
+            state["child"] = subprocess.Popen(c, env=env)
+        except FileNotFoundError:
+            log(f"找不到命令：{c[0]}")
+            return 127
+        if my_id:
+            with session(cfg) as ctx:
+                for L in ctx.st["leases"].values():
+                    if L["id"] == my_id:
+                        L.setdefault("pids", []).append(state["child"].pid)
+        while True:
+            try:
+                rc = state["child"].wait()
+                break
+            except InterruptedError:
+                continue
+        return rc if rc >= 0 else 128 - rc
+
+    try:
+        rc = spawn(cmd)
+        if rc == XCODEBUILD_NOINPUT and fallback:
+            log("该 scheme 不支持 test-without-building，在锁内改跑完整 xcodebuild test")
+            rc = spawn(fallback)
+        return rc
+    finally:
+        for s, h in old.items():
+            signal.signal(s, h)
+        if my_id:
+            try:
+                with session(cfg) as ctx:
+                    for d in lease_devs(ctx.st, my_id):
+                        end_lease(ctx, d, "done")
+                sims = [d for d in need if is_sim(d)]
+                if sims:
+                    sim_touch(sims, identity())
+                log(f"已释放 {', '.join(disp(d) for d in need)}")
+            except Exception as e:
+                log(f"释放失败（进程退出后会自动回收）：{e}")
+
+
+def substitute(args: list, cfg: dict, keys: list) -> list:
+    out = []
+    for a in args:
+        if "{udid" in a:
+            if keys:
+                a = a.replace("{udid}", cfg["devices"][keys[0]]["udid"])
+            for k in cfg["devices"]:
+                a = a.replace("{udid:%s}" % k, cfg["devices"][k]["udid"])
+        out.append(a)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# xcodebuild / devicectl 参数解析（拦截脚本与 run 共用）
+# ---------------------------------------------------------------------------
+
+def xcode_actions(args: list) -> list:
+    acts = []
+    for i, a in enumerate(args):
+        if a in XCODEBUILD_ACTIONS:
+            prev = args[i - 1] if i else ""
+            if prev.startswith("-") and ":" not in prev and prev not in XCODEBUILD_BOOL_FLAGS:
+                continue  # 是某个选项的值，例如 -scheme test
+            acts.append((i, a))
+    return acts
+
+
+def rewrite_destination(spec: str, cfg: dict) -> str:
+    parts = []
+    for part in spec.split(","):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            if k.strip().lower() in ("id", "name") and v.strip() in cfg["devices"]:
+                part = "id=" + cfg["devices"][v.strip()]["udid"]
+        parts.append(part)
+    return ",".join(parts)
+
+
+def xcodebuild_targets(args: list, cfg: dict):
+    """返回 (要锁的设备, 动作列表, 改写后的参数)。"""
+    args = list(args)
+    keys = []
+    # 真人和后台工具不排队；UI 自动化的常驻 runner 会挂很久，也不能占着锁
+    with_sims = (identity()["kind"] == "agent" and not any(SIM_RUNNER_RE.search(a) for a in args)
+                 and any(a in XCODEBUILD_LOCK_ACTIONS for _, a in xcode_actions(args)))
+    for i, a in enumerate(args):
+        if a == "-destination" and i + 1 < len(args):
+            args[i + 1] = rewrite_destination(args[i + 1], cfg)
+            if with_sims:
+                k, args[i + 1] = resolve_sim_destination(args[i + 1])
+                if k:
+                    keys.append(k)
+                    continue
+            for part in args[i + 1].split(","):
+                if "=" in part:
+                    k, v = part.split("=", 1)
+                    if k.strip().lower() in ("id", "name"):
+                        d = resolve_device(cfg, v)
+                        if d:
+                            keys.append(d)
+    acts = xcode_actions(args)
+    if not any(a in XCODEBUILD_LOCK_ACTIONS for _, a in acts):
+        return [], acts, args
+    return sorted(set(keys)), acts, args
+
+
+def split_xcodebuild_test(prefix: list, args: list, acts: list):
+    """xcodebuild test → (锁外 build-for-testing, 锁内 test-without-building, 原命令兜底)。不适用返回 None。"""
+    if os.environ.get("DEVICE_LOCK_SPLIT") == "0":
+        return None
+    test_idx = [i for i, a in acts if a == "test"]
+    if not test_idx:
+        return None
+    build, skip = [], False
+    for i, a in enumerate(args):
+        if skip:
+            skip = False
+            continue
+        if a in ("-resultBundlePath", "-resultStreamPath"):
+            skip = True
+            continue
+        build.append("build-for-testing" if i in test_idx else a)
+    test = ["test-without-building" if i in test_idx else a for i, a in enumerate(args)]
+    return prefix + build, prefix + test, prefix + args
+
+
+def devicectl_targets(args: list, cfg: dict):
+    args = list(args)
+    keys = []
+    for i, a in enumerate(args):
+        val = None
+        if a in ("--device", "-d") and i + 1 < len(args):
+            val = args[i + 1]
+            if val in cfg["devices"]:
+                args[i + 1] = cfg["devices"][val]["udid"]
+        elif a.startswith("--device="):
+            val = a.split("=", 1)[1]
+            if val in cfg["devices"]:
+                args[i] = "--device=" + cfg["devices"][val]["udid"]
+        if val:
+            k = resolve_device(cfg, val)
+            if k:
+                keys.append(k)
+    if not args or args[0] != "device" or len(args) < 2 or args[1] in DEVICECTL_READONLY:
+        return [], args
+    return sorted(set(keys)), args
+
+
+def analyze_command(cmd: list, cfg: dict):
+    """识别命令要碰的真机。返回 (设备, 改写后的命令, 拆分方案或 None, 说明)。"""
+    if not cmd:
+        return [], cmd, None, ""
+    tool = os.path.basename(cmd[0])
+    if tool == "xcodebuild":
+        keys, acts, rest = xcodebuild_targets(cmd[1:], cfg)
+        prefix = [REAL["xcodebuild"]]
+        split = split_xcodebuild_test(prefix, rest, acts) if keys else None
+        return keys, prefix + rest, split, "xcodebuild " + "/".join(a for _, a in acts)
+    if tool == "xcrun":
+        args, i, sub = cmd[1:], 0, None
+        while i < len(args):
+            a = args[i]
+            if a in ("--sdk", "-sdk", "--toolchain", "-toolchain"):
+                i += 2
+                continue
+            if a.startswith("-"):
+                i += 1
+                continue
+            sub = a
+            break
+        prefix = [REAL["xcrun"]] + args[:i + 1]
+        if sub == "xcodebuild":
+            keys, acts, rest = xcodebuild_targets(args[i + 1:], cfg)
+            split = split_xcodebuild_test(prefix, rest, acts) if keys else None
+            return keys, prefix + rest, split, "xcodebuild " + "/".join(a for _, a in acts)
+        if sub == "simctl":
+            return [], prefix + args[i + 1:], None, "simctl"
+        if sub == "devicectl":
+            keys, rest = devicectl_targets(args[i + 1:], cfg)
+            note = "devicectl " + " ".join(x for x in rest[:3] if not x.startswith("-"))
+            return keys, prefix + rest, None, note
+    return [], cmd, None, ""
+
+
+def run_smart(cfg: dict, devs: list, cmd: list, note: str, wait: float, token=None) -> int:
+    """对 xcodebuild test 先锁外构建再锁内测试；其余命令直接加锁执行。"""
+    cmd = substitute(cmd, cfg, sorted(devs))
+    keys, cmd2, split, _ = analyze_command(cmd, cfg)
+    held = set(u for u in os.environ.get("DEVICE_LOCK_HELD", "").split(",") if u)
+    already = token or all(cfg["devices"][d]["udid"] in held for d in devs)
+    if split and not already:
+        build, test, full = split
+        log("阶段 1/2：锁外构建（build-for-testing），不占用设备")
+        env = dict(os.environ)
+        rc = subprocess.call(substitute(build, cfg, sorted(devs)), env=env)
+        if rc != 0:
+            log(f"构建失败（exit {rc}），未占用设备")
+            return rc
+        log(f"阶段 2/2：排队占用 {', '.join(disp(d) for d in devs)} 跑测试（test-without-building）")
+        return run_locked(cfg, devs, test, note, wait, token, fallback=full)
+    return run_locked(cfg, devs, cmd2 if keys else cmd, note, wait, token)
+
+
+def guard(tool: str, args: list) -> int:
+    real_cmd = [REAL[tool]] + args
+    if os.environ.get("DEVICE_LOCK_DISABLE") == "1":
+        os.execv(real_cmd[0], real_cmd)
+    try:
+        cfg = load_config()
+        keys, cmd2, _, desc = analyze_command([tool] + args, cfg)
+        if desc == "simctl":
+            at = cmd2.index("simctl") + 1
+            if at < len(cmd2) and not cmd2[at].startswith("-"):
+                return guard_simctl(cmd2, at, cfg)
+            os.execv(cmd2[0], cmd2)
+        sims = [k for k in keys if is_sim(k)]
+        held = set(u for u in os.environ.get("DEVICE_LOCK_HELD", "").split(",") if u)
+        keys = [k for k in keys if cfg["devices"][k]["udid"] not in held]
+        tok = os.environ.get("DEVICE_LOCK_TOKEN")
+        if keys and tok:
+            with session(cfg) as ctx:
+                mine = set(claim(ctx, tok))
+            keys = [k for k in keys if k not in mine]
+        if sims:
+            me, leases = identity(), read_state()["leases"]
+            keys = [k for k in keys if not (is_sim(k) and leases.get(k, {}).get("mode") == "lease" and same_session(leases[k], me))]
+            warn_shared([k for k in keys if is_sim(k) and k not in leases], sim_scan(), read_state(), me)
+            sim_touch([k for k in sims if k not in keys], me)
+        if not keys:
+            os.execv(cmd2[0], cmd2)
+    except SystemExit:
+        raise
+    except Exception as e:  # 解析/状态出错时放行，绝不能把 xcrun 搞坏
+        log(f"拦截逻辑出错，直接放行：{e}")
+        os.execv(real_cmd[0], real_cmd)
+    note = os.environ.get("DEVICE_LOCK_NOTE") or f"auto: {desc}"
+    log(f"检测到对{kind_label(keys)} {', '.join(disp(k) for k in keys)} 的操作，自动排队加锁（{desc}）")
+    return run_smart(cfg, keys, cmd2, note, tool_wait())
+
+
+# ---------------------------------------------------------------------------
+# 设备探测
+# ---------------------------------------------------------------------------
+
+def probe_devices() -> list:
+    fd, tmp = tempfile.mkstemp(suffix=".json")
+    os.close(fd)
+    try:
+        subprocess.run([REAL["xcrun"], "devicectl", "list", "devices", "--json-output", tmp],
+                       capture_output=True, timeout=60, check=False)
+        data = json.loads(Path(tmp).read_text() or "{}")
+    finally:
+        os.unlink(tmp)
+    out = []
+    for d in data.get("result", {}).get("devices", []):
+        hw = d.get("hardwareProperties", {})
+        if hw.get("reality") != "physical" or hw.get("deviceType") not in ("iPhone", "iPad"):
+            continue
+        conn = d.get("connectionProperties", {})
+        out.append({
+            "udid": hw.get("udid"), "identifier": d.get("identifier"),
+            "name": d.get("deviceProperties", {}).get("name"),
+            "model": hw.get("marketingName"), "type": hw.get("deviceType"),
+            "ecid": str(hw.get("ecid")) if hw.get("ecid") else None,
+            "connected": conn.get("tunnelState") == "connected",
+            "transport": conn.get("transportType"),
+        })
+    return out
+
+
+def refresh_connected(cfg: dict, force=False) -> None:
+    try:
+        st = json.loads(STATE_FILE.read_text(encoding="utf-8")) if STATE_FILE.exists() else {}
+    except Exception:
+        st = {}
+    if not force and time.time() - st.get("connected_at", 0) < CONNECTED_REFRESH:
+        return
+    found = {d["udid"]: d["connected"] for d in probe_devices()}
+    with session(cfg) as ctx:
+        ctx.st["connected"] = {k: bool(found.get(v["udid"])) for k, v in cfg["devices"].items()}
+        ctx.st["connected_at"] = time.time()
+
+
+def slug(s: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", (s or "").lower()).strip("-")
+    return s or "device"
+
+
+# ---------------------------------------------------------------------------
+# 子命令
+# ---------------------------------------------------------------------------
+
+def cmd_setup(args) -> int:
+    found = probe_devices()
+    if not found:
+        log("没探测到已配对的 iPhone / iPad 真机")
+        return 1
+    old = load_config()
+    by_udid = {v.get("udid"): k for k, v in old["devices"].items()}
+    devices = {}
+    for d in sorted(found, key=lambda x: (not x["connected"], x["name"] or "")):
+        key = by_udid.get(d["udid"])
+        if not key:
+            base = d["type"].lower()
+            key = base if base not in devices and base not in old["devices"] else f"{base}-{slug(d['name'])}"
+        entry = {k: d[k] for k in ("udid", "identifier", "name", "model", "type", "ecid")}
+        entry["aliases"] = old["devices"].get(key, {}).get("aliases", [])
+        devices[key] = entry
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text(json.dumps({"devices": devices, "sim": old["sim"]}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"已写入 {CONFIG_FILE}")
+    refresh_connected(load_config(), force=True)
+    return cmd_devices(args, found)
+
+
+def cmd_devices(_args, found=None) -> int:
+    cfg = load_config()
+    if found is None:
+        found = probe_devices()
+    conn = {d["udid"]: d for d in found}
+    for key, dev in cfg["devices"].items():
+        d = conn.get(dev["udid"])
+        state = f"已连接（{d['transport']}）" if d and d["connected"] else "未连接"
+        print(f"{key:<15}{dev.get('name')} · {dev.get('model')} · {state} · {dev['udid']}")
+    return 0
+
+
+def describe_lease(L: dict, now: float) -> str:
+    s = f"{L['who']} · {'单条命令' if L['mode'] == 'run' else '租约'} · 已用 {fmt_age(now - L['since'])}"
+    if L["mode"] == "lease":
+        if L.get("claimed"):
+            s += f" · 剩 {fmt_age(L['expires'] - now)}"
+        else:
+            s += f" · 已轮到、等对方确认（{fmt_age(L['claim_deadline'] - now)} 后让给下一位）"
+    if L.get("note"):
+        s += f" · {L['note']}"
+    return s
+
+
+def cmd_status(args) -> int:
+    cfg = load_config()
+    try:
+        refresh_connected(cfg)
+    except Exception:
+        pass
+    now = time.time()
+    with session(cfg) as ctx:
+        lines = sim_lines(ctx, now)
+        st = json.loads(json.dumps(ctx.st))
+    if args.json:
+        print(json.dumps(st, ensure_ascii=False, indent=1))
+        return 0
+    med = hold_medians()
+    conn = st.get("connected", {})
+    for key, dev in cfg["devices"].items():
+        c = conn.get(key)
+        cs = "已连接" if c else ("未连接" if c is False else "连接未知")
+        L = st["leases"].get(key)
+        print(f"{key:<15}{dev.get('name')}（{dev.get('model')}）· {cs}")
+        print(f"{'':<15}{'占用：' + describe_lease(L, now) if L else '空闲'}")
+    print("\n" + "\n".join(lines))
+    if st["queue"]:
+        print("\n排队（先来先得）：")
+        for i, t in enumerate(st["queue"], 1):
+            want = " + ".join(disp(g[0]) + (f" 等 {len(g)} 台任一" if len(g) > 1 else "") for g in t["groups"]) if t.get("groups") else ("任一台 " if t["match"] == "any" else "") + "/".join(t["want"]) if t["match"] == "any" else ",".join(t["want"])
+            kind = "预约·轮到会通知" if t["kind"] == "reserve" else "阻塞等待中"
+            print(f"  {i}. {t['who']} · 要 {want} · {kind} · 已等 {fmt_age(now - t['since'])} · "
+                  f"预计{fmt_eta(eta_seconds(st, t, med, now))}{' · ' + t['note'] if t.get('note') else ''}")
+    return 0
+
+
+def cmd_reserve(args) -> int:
+    cfg = load_config()
+    want, match, groups = parse_spec(cfg, args.device)
+    ident = identity()
+    med = hold_medians()
+    with session(cfg) as ctx:
+        st = ctx.st
+        # 幂等：同一会话对同一组设备重复预约，返回已有的
+        same = lambda x: (x.get("want") == want and (x.get("groups") or groups) == groups) and ((ident["thread"] and x.get("thread") == ident["thread"])
+                                                    or (ident["owner_pid"] and x.get("owner_pid") == ident["owner_pid"]))
+        fits = lambda ds: (len(ds) == len(groups) and all(any(d in g for g in groups) for d in ds)) if groups else all(d in want for d in ds)
+        existing = next((L for L in st["leases"].values() if L["mode"] == "lease" and same(dict(L, want=want if match != "all" and fits(L["devices"]) else sorted(L["devices"])))), None)
+        t = next((x for x in st["queue"] if x["kind"] == "reserve" and same(x)), None)
+        if existing:
+            lid = existing["id"]
+            claim(ctx, lid)
+        elif t:
+            lid = t["id"]
+        else:
+            t = new_ticket("reserve", "lease", want, match, args.note, args.ttl, ident, waiter=True, groups=groups)
+            st["queue"].append(t)
+            lid = t["id"]
+            ctx.reconcile()
+            if not lease_devs(st, lid):
+                find_ticket(st, lid)["waiter_pid"] = None
+        devs = lease_devs(st, lid)
+        if devs:
+            claim(ctx, lid, args.ttl)
+        else:
+            t = find_ticket(st, lid)
+            pos, eta = st["queue"].index(t) + 1, eta_seconds(st, t, med, time.time())
+            holders = sim_wait_reason(st, t) if groups else "；".join(f"{d} 正被 {st['leases'][d]['who']} 使用" for d in want if d in st["leases"])
+    if devs:
+        print_grant(cfg, lid, devs, args.json, args.ttl)
+        return 0
+    how = ("轮到你时会给本 T3 线程发消息，消息里有接下来怎么做" if ident["thread"]
+           else f"不在 T3 里：后台执行 `device-lock wait {lid}`，结束即轮到你（也会弹 macOS 通知）")
+    if args.json:
+        print(json.dumps({"status": "queued", "token": lid, "position": pos, "eta_seconds": round(eta), "holders": holders}))
+    else:
+        print("status=queued")
+        print(f"token={lid}")
+        print(f"position={pos}")
+        print(f"eta={fmt_eta(eta)}")
+        print(f"提示：{holders}。{how}。等待期间去做不需要设备的事（比如先 build-for-testing），不要轮询；"
+              f"不再需要就 device-lock release {lid}")
+    return 0
+
+
+def cmd_wait(args) -> int:
+    cfg = load_config()
+    try:
+        lid, devs = wait_for_grant(cfg, existing_id=args.token, wait=args.timeout)
+    except WaitTimeout as e:
+        log(f"还没轮到（预约仍保留在队列里）：{e}")
+        return EXIT_TIMEOUT
+    except TicketGone:
+        log(f"找不到 token {args.token} 的预约或租约（可能已过期、被取消，或轮到后没确认被让出）。需要就重新 reserve。")
+        return 1
+    print_grant(cfg, lid, devs, args.json)
+    return 0
+
+
+def cmd_acquire(args) -> int:
+    cfg = load_config()
+    want, match, groups = parse_spec(cfg, args.device)
+    t = new_ticket("wait", "lease", want, match, args.note, args.ttl, identity(), waiter=True, groups=groups)
+    try:
+        lid, devs = wait_for_grant(cfg, ticket=t, wait=args.wait)
+    except WaitTimeout as e:
+        log(f"排队超时：{e}。稍后重试，或改用 device-lock reserve 预约（轮到会通知）。")
+        return EXIT_TIMEOUT
+    except KeyboardInterrupt:
+        return 130
+    with session(cfg) as ctx:
+        claim(ctx, lid, args.ttl)
+    print_grant(cfg, lid, devs, args.json, args.ttl)
+    return 0
+
+
+def _token_arg(args) -> str:
+    tok = getattr(args, "token_opt", None) or args.token
+    if not tok:
+        log("缺少 token")
+        sys.exit(EXIT_USAGE)
+    return tok
+
+
+def cmd_renew(args) -> int:
+    cfg = load_config()
+    tok = _token_arg(args)
+    with session(cfg) as ctx:
+        devs = claim(ctx, tok, args.ttl)
+        exp = min((L["expires"] for L in ctx.st["leases"].values() if L["id"] == tok and L["mode"] == "lease"), default=None)
+        queued = find_ticket(ctx.st, tok)
+    if devs:
+        print(f"{'、'.join(disp(d) for d in devs)} 已确认/续租，{fmt_age(exp - time.time()) if exp else ''}后到期。token={tok}")
+        return 0
+    if queued:
+        log(f"token {tok} 还在排队，没轮到，不需要续租")
+        return 1
+    log(f"token {tok} 没有有效租约（可能已过期或被让出）。需要就重新 reserve。")
+    return 1
+
+
+def cmd_release(args) -> int:
+    cfg = load_config()
+    tok = _token_arg(args)
+    with session(cfg) as ctx:
+        devs = lease_devs(ctx.st, tok)
+        for d in devs:
+            end_lease(ctx, d, "released")
+        t = find_ticket(ctx.st, tok)
+        if t:
+            ctx.st["queue"].remove(t)
+        # 模拟器谁用谁关；正好有人在排这台就直接交过去，省一次重启
+        sims, off = [d for d in devs if is_sim(d)], []
+        if sims:
+            ctx.reconcile()
+            if not args.keep and not user_in_simulator():
+                off = [d for d in sims if d not in ctx.st["leases"] and d[4:] in ctx.scan
+                       and d[4:] not in ctx.st.get("sim_stopping", {})]
+                for d in off:
+                    sim_stop(ctx, d[4:], time.time(), "closed")
+    if devs:
+        print(f"{'、'.join(disp(d) for d in devs)} 已释放" + (f"，正在关机：{'、'.join(disp(d) for d in off)}" if off else ""))
+    elif t:
+        print(f"预约 {tok} 已取消")
+    else:
+        log(f"token {tok} 没有对应的租约或预约（可能已过期被自动回收）")
+        return 1
+    return 0
+
+
+def cmd_mine(args) -> int:
+    cfg = load_config()
+    ident = identity()
+    now = time.time()
+    with session(cfg) as ctx:
+        st = json.loads(json.dumps(ctx.st))
+
+    def is_mine(x):
+        return (ident["thread"] and x.get("thread") == ident["thread"]) or \
+               (ident["owner_pid"] and x.get("owner_pid") == ident["owner_pid"])
+
+    rows = []
+    seen = set()
+    for d, L in st["leases"].items():
+        if is_mine(L) and L["id"] not in seen:
+            seen.add(L["id"])
+            rows.append(f"持有 {','.join(disp(x) for x in lease_devs(st, L['id']))} · token={L['id']} · {describe_lease(L, now)}")
+    for t in st["queue"]:
+        if is_mine(t):
+            rows.append(f"排队 {'/'.join(disp(x) for x in t['want'][:3])} · token={t['id']} · 第 {st['queue'].index(t) + 1} 位 · {t.get('note', '')}")
+    print("\n".join(rows) if rows else f"当前会话（{ident['who']}）没有持有或预约任何设备")
+    return 0
+
+
+def cmd_log(args) -> int:
+    rows = read_history(args.n)
+    reasons = {"done": "完成", "released": "释放", "expired": "租约到期", "claim_timeout": "未确认让出",
+               "owner_gone": "会话已退出", "forced": "强制清锁",
+               "idle": "闲置自动关机", "evicted": "闲置，让出名额", "closed": "用完关机"}
+    for r in rows[-args.n:]:
+        print(f"{time.strftime('%m-%d %H:%M', time.localtime(r['start']))}  {disp(r['dev']):<8} {fmt_age(r['dur']):>8}  "
+              f"排队 {fmt_age(r.get('waited', 0)):>6}  {reasons.get(r['reason'], r['reason'])}  {r.get('who')}  {r.get('note') or ''}")
+    if not rows:
+        print("还没有使用记录")
+    return 0
+
+
+def cmd_force_release(args) -> int:
+    cfg = load_config()
+    want, _, _ = parse_spec(cfg, args.device)
+    with session(cfg) as ctx:
+        gone = [(d, end_lease(ctx, d, "forced")) for d in want if d in ctx.st["leases"]]
+    for d, L in gone:
+        print(f"{disp(d)} 已强制清锁（原持有者：{L.get('who')}）")
+    if not gone:
+        print("本来就空闲")
+    return 0
+
+
+def cmd_tick(_args) -> int:
+    cfg = load_config()
+    try:
+        refresh_connected(cfg)
+    except Exception as e:
+        log(f"探测设备失败：{e}")
+    with session(cfg) as ctx:
+        now = time.time()
+        plan = sim_reap_plan(ctx, now)
+        if plan and not user_in_simulator():
+            for _, u in plan:
+                sim_stop(ctx, u, now, "idle")
+    return 0
+
+
+PLIST = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{label}</string>
+  <key>ProgramArguments</key>
+  <array><string>/usr/bin/python3</string><string>{script}</string><string>tick</string></array>
+  <key>StartInterval</key><integer>15</integer>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityIO</key><true/>
+  <key>StandardOutPath</key><string>{logfile}</string>
+  <key>StandardErrorPath</key><string>{logfile}</string>
+</dict>
+</plist>
+"""
+
+
+def cmd_install_agent(_args) -> int:
+    logfile = HOME / "Library/Logs/device-lock.log"
+    PLIST_FILE.parent.mkdir(parents=True, exist_ok=True)
+    PLIST_FILE.write_text(PLIST.format(label=LAUNCHD_LABEL, script=os.path.abspath(__file__), logfile=logfile))
+    dom = f"gui/{os.getuid()}"
+    subprocess.run(["/bin/launchctl", "bootout", f"{dom}/{LAUNCHD_LABEL}"], capture_output=True)
+    r = subprocess.run(["/bin/launchctl", "bootstrap", dom, str(PLIST_FILE)], capture_output=True, text=True)
+    if r.returncode != 0:
+        log(f"launchctl bootstrap 失败：{r.stderr.strip()}")
+        return 1
+    print(f"已安装 launchd 巡检：{PLIST_FILE}（每 15 秒），日志 {logfile}")
+    return 0
+
+
+def cmd_uninstall_agent(_args) -> int:
+    subprocess.run(["/bin/launchctl", "bootout", f"gui/{os.getuid()}/{LAUNCHD_LABEL}"], capture_output=True)
+    if PLIST_FILE.exists():
+        PLIST_FILE.unlink()
+    print("已卸载 launchd 巡检")
+    return 0
+
+
+def cmd_run(args) -> int:
+    cfg = load_config()
+    if not args.cmd:
+        log("缺少要执行的命令：device-lock run iphone -- <命令…>")
+        return EXIT_USAGE
+    want, match, groups = parse_spec(cfg, args.device)
+    if groups:
+        with session(cfg) as ctx:
+            picks, me = [], dict(identity(), mode="lease")
+            for g in groups:
+                picks.append(sim_rank(ctx, me, g, time.time(), set(picks)) or next((k for k in g if k not in picks), g[0]))
+        want = picks
+    if match == "any":
+        # 任一台：先看有没有空闲的，没有就排在第一台候选上
+        with session(cfg) as ctx:
+            conn = ctx.st.get("connected", {})
+            free = [d for d in want if d not in ctx.st["leases"] and conn.get(d) is not False]
+        want = [free[0] if free else next((d for d in want if conn.get(d) is not False), want[0])]
+    note = args.note or " ".join(args.cmd)[:120]
+    return run_smart(cfg, want, args.cmd, note, args.wait, args.token or os.environ.get("DEVICE_LOCK_TOKEN"))
+
+
+def main(argv: list) -> int:
+    if len(argv) >= 2 and argv[0] == "_guard":
+        return guard(argv[1], argv[2:])
+
+    p = argparse.ArgumentParser(prog="device-lock", description="多 Agent 共享真机和模拟器的预约 / 排队系统")
+    sp = p.add_subparsers(dest="cmd_name")
+
+    s = sp.add_parser("status")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_status)
+
+    s = sp.add_parser("reserve")
+    s.add_argument("device")
+    s.add_argument("--note")
+    s.add_argument("--ttl", type=parse_duration, default=DEFAULT_TTL)
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_reserve)
+
+    s = sp.add_parser("wait")
+    s.add_argument("token")
+    s.add_argument("--timeout", type=parse_duration, default=3600)
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_wait)
+
+    s = sp.add_parser("acquire")
+    s.add_argument("device")
+    s.add_argument("--note")
+    s.add_argument("--ttl", type=parse_duration, default=DEFAULT_TTL)
+    s.add_argument("--wait", type=parse_duration, default=DEFAULT_WAIT)
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--who", help=argparse.SUPPRESS)
+    s.set_defaults(fn=cmd_acquire)
+
+    for name, fn in (("renew", cmd_renew), ("release", cmd_release)):
+        s = sp.add_parser(name)
+        s.add_argument("token", nargs="?", help="token；兼容旧写法 `<设备> --token X`")
+        s.add_argument("--token", dest="token_opt")
+        if name == "renew":
+            s.add_argument("--ttl", type=parse_duration, default=None)
+        else:
+            s.add_argument("--keep", action="store_true", help="模拟器只释放、不关机")
+        s.set_defaults(fn=fn)
+
+    s = sp.add_parser("mine")
+    s.set_defaults(fn=cmd_mine)
+
+    s = sp.add_parser("log")
+    s.add_argument("-n", type=int, default=20)
+    s.set_defaults(fn=cmd_log)
+
+    s = sp.add_parser("sims")
+    s.add_argument("action", nargs="?", choices=["list", "reap", "limit"], default="list")
+    s.add_argument("value", nargs="?", type=int)
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_sims)
+
+    s = sp.add_parser("devices")
+    s.set_defaults(fn=cmd_devices)
+    s = sp.add_parser("setup")
+    s.set_defaults(fn=cmd_setup)
+    s = sp.add_parser("tick")
+    s.set_defaults(fn=cmd_tick)
+    s = sp.add_parser("install-agent")
+    s.set_defaults(fn=cmd_install_agent)
+    s = sp.add_parser("uninstall-agent")
+    s.set_defaults(fn=cmd_uninstall_agent)
+
+    s = sp.add_parser("force-release")
+    s.add_argument("device")
+    s.set_defaults(fn=cmd_force_release)
+
+    s = sp.add_parser("run")
+    s.add_argument("device")
+    s.add_argument("--note")
+    s.add_argument("--token")
+    s.add_argument("--wait", type=parse_duration, default=DEFAULT_WAIT)
+    s.add_argument("--who", help=argparse.SUPPRESS)
+    s.set_defaults(fn=cmd_run)
+
+    sp.add_parser("help")
+
+    run_cmd = None
+    if argv and argv[0] == "run":
+        if "--" not in argv:
+            log("用法：device-lock run <设备> [--note …] [--token …] [--wait …] -- <命令…>（必须用 -- 分隔命令）")
+            return EXIT_USAGE
+        i = argv.index("--")
+        argv, run_cmd = argv[:i], argv[i + 1:]
+    args = p.parse_args(argv)
+    if run_cmd is not None:
+        args.cmd = run_cmd
+    if not getattr(args, "fn", None):
+        print(__doc__.strip())
+        return 0
+    if getattr(args, "who", None):
+        identity()["who"] = args.who
+    try:
+        return args.fn(args)
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
